@@ -172,7 +172,7 @@ class BCFOptimalController:
         model_wrapper: Any,
         cfg: ControllerConfig,
         useCbf: bool = True,
-        keypoint_to_log: int = 7,
+        keypoint_to_log: int = -1,
     ) -> None:
         self.cfg = cfg
         self.model_wrapper = model_wrapper
@@ -318,6 +318,9 @@ class BCFOptimalController:
         self.u_prev = np.zeros(self.n_vars, dtype=np.float64)
         self.N_miss = 0
         self.slack = np.zeros(self.nq, dtype=np.float64)
+        self.unfeasible_cnt = "FEASIBLE"
+        self.check_delta = False
+        self.delta_q_max = np.copy(self.cfg.delta_q_max)
 
     def step(
         self,
@@ -357,6 +360,7 @@ class BCFOptimalController:
 
         # Compute forward kinematics and frame Jacobians for monitored links
         pin.computeForwardKinematicsDerivatives(self.model, self.data, self.q, self.dq, self.ddq)
+        pin.updateFramePlacements(self.model, self.data)
 
         nF = len(self.frames_ids)
         frames_p = np.zeros((nF, 3), dtype=np.float64)
@@ -397,6 +401,7 @@ class BCFOptimalController:
         margin_C0 = cfg.C_0 if getattr(cfg, "C_0", None) is not None else cfg.C
         delta_H = getattr(cfg, "delta_H", 0.0)
         sigma_psi = np.array([cfg.sigma_p, 0.0, cfg.sigma_v, cfg.sigma_a], dtype=np.float64)
+        DDtraj_max_eff = 0.0 if self.check_delta else cfg.DDtrajectory_time_max
 
         row, h_min, d_min, vr_min, vh_min, htest, dtest, i_h, i_d = assemble_qp_inplace(
             self.P_vel, self.b_pos, self.b_vel, self.b_scaling,
@@ -408,7 +413,7 @@ class BCFOptimalController:
             self.q_min, self.q_max,
             cfg.Dq_max, cfg.DDq_max, self.delta_q_max,
             frames_p, frames_v, Jlins, dJlins, obs_pos, obs_vel, obs_acc,
-            cfg.Tr, cfg.a_s, margin_C0, cfg.gamma, cfg.DDtrajectory_time_max, 1e-12, self.qp_scaling, self.useCbf,
+            cfg.Tr, cfg.a_s, margin_C0, cfg.gamma, DDtraj_max_eff, 1e-12, self.qp_scaling, self.useCbf,
             self.keypoint_to_log, delta_H,
             sigma_psi, cfg.beta,
             self.capsule_segments, cfg.robot_capsule_radius, cfg.human_capsule_radius,
@@ -454,7 +459,7 @@ class BCFOptimalController:
             else:
                 # Multiple consecutive missed deadlines: apply deterministic emergency braking
                 u[:nq] = np.clip(-self.dq / Tc, -cfg.DDq_max, cfg.DDq_max)
-                u[nq] = np.clip(-self.Dtrajectory_time / Tc, -cfg.DDtrajectory_time_max, cfg.DDtrajectory_time_max)
+                u[nq] = -self.Dtrajectory_time / Tc
                 if cfg.use_soft_tube:
                     u[nq + 1:] = 0.0
                 self.u_prev = u.copy()
@@ -467,11 +472,13 @@ class BCFOptimalController:
                 u, *_ = quadprog.solve_qp(P, b, A.T, c, 0)
                 self.N_miss = 0
                 self.u_prev = u.copy()
+                if not self.check_delta:
+                    self.unfeasible_cnt = "FEASIBLE"
             except ValueError as err:
                 if "constraints are inconsistent" in str(err):
                     # Safety fallback mode: command maximum deceleration opposing motion
                     u[:nq] = np.clip(-self.dq / Tc, -cfg.DDq_max, cfg.DDq_max)
-                    u[nq] = np.clip(-self.Dtrajectory_time / Tc, -cfg.DDtrajectory_time_max, cfg.DDtrajectory_time_max)
+                    u[nq] = -self.Dtrajectory_time / Tc
                     if cfg.use_soft_tube:
                         u[nq + 1:] = 0.0
                     self.N_miss = 0

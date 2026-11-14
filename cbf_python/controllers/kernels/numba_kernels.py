@@ -280,11 +280,14 @@ def append_cbf_rows_loop(
 
     if use_caps:
         nSeg = capsule_segments.shape[0]
+        r_total = r_robot + r_human
         for s in range(nSeg):
             f1 = capsule_segments[s, 0]
             f2 = capsule_segments[s, 1]
             p1 = frames_p[f1]
             p2 = frames_p[f2]
+            d_seg = p2 - p1
+            seg_len = np.sqrt(np.dot(d_seg, d_seg))
             for o in range(nO):
                 op = obs_p[o]
                 ov = obs_v[o]
@@ -300,10 +303,18 @@ def append_cbf_rows_loop(
                 dJlin_star = (1.0 - s_star) * dJlins[f1] + s_star * dJlins[f2]
                 vlin_star = (1.0 - s_star) * frames_vlin[f1] + s_star * frames_vlin[f2]
 
+                # Cylinder wall axial sliding geometry when 0 < s_star < 1
+                e_axis = np.zeros(3, dtype=np.float64)
+                dv_link_over_L = np.zeros(3, dtype=np.float64)
+                if s_star > atol and s_star < (1.0 - atol) and seg_len > atol:
+                    inv_len = 1.0 / seg_len
+                    e_axis = d_seg * inv_len
+                    dv_link_over_L = (frames_vlin[f2] - frames_vlin[f1]) * inv_len
+
                 h, row_vec, bound, d, vr, vh = compute_h_and_constraints_numba(
-                    p_r_surf, p_h_surf, vlin_star, ov, Tr, a_s, C, oa, atol,
+                    c1, c2, vlin_star, ov, Tr, a_s, C, oa, atol,
                     Jlin_star, dJlin_star, dq, gamma, HAS_CBF, delta_H, tc,
-                    sigma_psi, beta
+                    sigma_psi, beta, r_total, e_axis, dv_link_over_L
                 )
 
                 if keypoint_to_log >= 0:

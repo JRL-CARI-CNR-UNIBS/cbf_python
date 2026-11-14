@@ -66,7 +66,7 @@ def run_episode(
             - intrusion_steps: Total count of active human intrusion control steps
     """
     model_wrapper = loadSharework(UR10E_JOINTS)
-    ctrl = BCFOptimalController(model_wrapper=model_wrapper, cfg=cfg, useCbf=True)
+    ctrl = BCFOptimalController(model_wrapper=model_wrapper, cfg=cfg, useCbf=True, keypoint_to_log=-1)
 
     bridge_config = load_yaml("bridges.yaml")
     fake_cfg = bridge_config.get("fake_bridge", {})
@@ -189,18 +189,8 @@ def run_episode(
             cart_err = float(np.linalg.norm(end_eff_pos - end_eff_nominal))
             sum_cart_error += cart_err
 
-            # 2. Dynamic SSM protective distance margin (ISO 15066 benchmark)
-            s_index = compute_dynamic_risk_index(
-                end_eff_pos=end_eff_pos,
-                end_eff_vel=end_eff_vel,
-                obs_positions=obs_pos,
-                obs_velocities=obs_vel,
-                obs_accelerations=obs_acc,
-                a_s=cfg.a_s,
-                T_r=cfg.Tr,
-                delta=1.25,
-                D_0=margin_C,
-            )
+            # 2. Dynamic SSM protective distance margin across all monitored capsules and obstacles
+            s_index = float(out["h_min"])
             if s_index < min_s_index:
                 min_s_index = s_index
 
@@ -214,7 +204,7 @@ def run_episode(
 
             # 3. Physical Joint Jerk (du/dt)
             ddq = out["ddq"]
-            dot_e = out["dq"] - nominal_Dq
+            dot_e = out["dq"] - curr_scaling * nominal_Dq
             if nsteps > 0:
                 jerk = (ddq - u_prev) / cfg.Tc
                 sum_jerk_sq += float(np.sum(jerk ** 2))
@@ -228,7 +218,7 @@ def run_episode(
             u_prev = ddq.copy()
 
             # 5. Solver Feasibility & Soft-Tube Slack
-            if out["unfeasible_cnt"] != "FEASIBLE":
+            if out["unfeasible_cnt"] == "UNFEASIBLE":
                 unfeasible_count += 1
 
             if cfg.use_soft_tube and "slack" in out and out["slack"] is not None:

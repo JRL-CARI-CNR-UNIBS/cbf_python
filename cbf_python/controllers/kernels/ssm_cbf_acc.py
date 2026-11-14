@@ -125,7 +125,7 @@ def dmin_and_jacobian_numba(
     t1 = 0.0
     if abs(a_h) > atol:
         t1_raw = v_diff / a_h
-        if (t0 + atol) < t1_raw < (t2 - atol):
+        if t0 <= t1_raw <= t2:
             t1 = t1_raw
             has_t1 = True
 
@@ -134,12 +134,12 @@ def dmin_and_jacobian_numba(
     t3 = 0.0
     if abs(m) > atol and (t4 - t2) > atol:
         t3_raw = (v_diff - a_max * t2) / m
-        if (t2 + atol) < t3_raw < (t4 - atol):
+        if t2 <= t3_raw <= t4:
             t3 = t3_raw
             has_t3 = True
 
     # Collect candidate extrema
-    uniq = np.empty(4, dtype=np.float64)
+    uniq = np.empty(5, dtype=np.float64)
     n = 0
 
     def add_candidate(tt):
@@ -153,6 +153,7 @@ def dmin_and_jacobian_numba(
     if v_r < 0.0:
         # Robot moving toward human: braking phase is relevant
         add_candidate(t0)
+        add_candidate(t2)
         add_candidate(t4)
         if has_t1:
             add_candidate(t1)
@@ -350,6 +351,8 @@ def jacobian_psi_times_fg_fast_numba(
     v_r: np.ndarray, v_h: np.ndarray,
     a_h_vec: np.ndarray,
     atol: float = 1e-12,
+    e_axis: np.ndarray = np.zeros(3, dtype=np.float64),
+    dv_link_over_L: np.ndarray = np.zeros(3, dtype=np.float64),
 ):
     """
     Returns:
@@ -375,20 +378,25 @@ def jacobian_psi_times_fg_fast_numba(
 
     v_diff = v_r - v_h
 
-    vr_rel = u[0] * v_r[0] + u[1] * v_r[1] + u[2] * v_r[2]
-    vh_rel = u[0] * v_h[0] + u[1] * v_h[1] + u[2] * v_h[2]
-    ah_rel = u[0] * a_h_vec[0] + u[1] * a_h_vec[1] + u[2] * a_h_vec[2]
+    v_diff_u = u[0] * v_diff[0] + u[1] * v_diff[1] + u[2] * v_diff[2]
+    v_diff_e = e_axis[0] * v_diff[0] + e_axis[1] * v_diff[1] + e_axis[2] * v_diff[2]
+    u_dot_dv = u[0] * dv_link_over_L[0] + u[1] * dv_link_over_L[1] + u[2] * dv_link_over_L[2]
 
-    # Positional gradient vectors (tangential vector / distance)
-    grad_pr_vr = (v_r - u * vr_rel) / d
-    grad_pr_vh = (v_h - u * vh_rel) / d
-    grad_pr_ah = (a_h_vec - u * ah_rel) / d
+    # Angular velocity of unit line-of-sight normal u = (c1 - c2) / d_center
+    # On cylinder wall (e_axis != 0): dot{u} = ((I - u u^T - e e^T) v_diff) / d_center - (u^T dv_link / L) e
+    # On hemispherical cap or point-to-point (e_axis == 0): dot{u} = ((I - u u^T) v_diff) / d_center
+    dot_u0 = (v_diff[0] - u[0] * v_diff_u - e_axis[0] * v_diff_e) / d - u_dot_dv * e_axis[0]
+    dot_u1 = (v_diff[1] - u[1] * v_diff_u - e_axis[1] * v_diff_e) / d - u_dot_dv * e_axis[1]
+    dot_u2 = (v_diff[2] - u[2] * v_diff_u - e_axis[2] * v_diff_e) / d - u_dot_dv * e_axis[2]
+
+    # Axial sliding rate along cylinder centerline: L * dot{s}^* = -e^T v_diff - d_center * (u^T dv_link / L)
+    L_s_dot = -v_diff_e - d * u_dot_dv
 
     Jpsi_f = np.zeros(4, dtype=np.float64)
-    Jpsi_f[0] = u[0] * v_diff[0] + u[1] * v_diff[1] + u[2] * v_diff[2]
-    Jpsi_f[1] = grad_pr_vr[0] * v_diff[0] + grad_pr_vr[1] * v_diff[1] + grad_pr_vr[2] * v_diff[2]
-    Jpsi_f[2] = grad_pr_vh[0] * v_diff[0] + grad_pr_vh[1] * v_diff[1] + grad_pr_vh[2] * v_diff[2]
-    Jpsi_f[3] = grad_pr_ah[0] * v_diff[0] + grad_pr_ah[1] * v_diff[1] + grad_pr_ah[2] * v_diff[2]
+    Jpsi_f[0] = v_diff_u
+    Jpsi_f[1] = (dot_u0 * v_r[0] + dot_u1 * v_r[1] + dot_u2 * v_r[2]) + u_dot_dv * L_s_dot
+    Jpsi_f[2] = dot_u0 * v_h[0] + dot_u1 * v_h[1] + dot_u2 * v_h[2]
+    Jpsi_f[3] = dot_u0 * a_h_vec[0] + dot_u1 * a_h_vec[1] + dot_u2 * a_h_vec[2]
 
     Jpsi_g = np.zeros((4, 3), dtype=np.float64)
     Jpsi_g[1, 0] = u[0]
@@ -476,6 +484,9 @@ def compute_h_lie_and_grad_numba(
     obs_acc: np.ndarray,
     atol: float,
     tc: float = 0.0,
+    r_total: float = 0.0,
+    e_axis: np.ndarray = np.zeros(3, dtype=np.float64),
+    dv_link_over_L: np.ndarray = np.zeros(3, dtype=np.float64),
 ):
     """
     Compute barrier margin h, drift Lie derivative L_f h, control Lie derivative L_g h,
@@ -484,16 +495,19 @@ def compute_h_lie_and_grad_numba(
     r0 = translation_bt[0] - obs_pos[0]
     r1 = translation_bt[1] - obs_pos[1]
     r2 = translation_bt[2] - obs_pos[2]
-    d = np.sqrt(r0 * r0 + r1 * r1 + r2 * r2)
+    d_center = np.sqrt(r0 * r0 + r1 * r1 + r2 * r2)
 
-    # Unit line-of-sight direction vector u pointing from human to robot
-    if d <= atol:
+    # Unit line-of-sight direction vector u pointing from human centerline to robot centerline
+    if d_center <= atol:
         u0, u1, u2 = 1.0, 0.0, 0.0
-        if d < atol:
-            d = atol
+        if d_center < atol:
+            d_center = atol
     else:
-        invd = 1.0 / d
+        invd = 1.0 / d_center
         u0, u1, u2 = r0 * invd, r1 * invd, r2 * invd
+
+    # Signed surface distance (preserves negative sign if capsules overlap without flipping u)
+    d = d_center - r_total
 
     # Project velocities and accelerations onto line-of-sight vector
     v_r = u0 * vel_lineare[0] + u1 * vel_lineare[1] + u2 * vel_lineare[2]
@@ -504,7 +518,9 @@ def compute_h_lie_and_grad_numba(
     h, Jh_psi = h_and_jacobian_numba(d, v_r, v_h, a_h, Tr, a_s, C, atol, tc)
 
     # Fast contraction of feature Jacobian with system drift f and input matrix g
-    Jpsi_f, Jpsi_g = jacobian_psi_times_fg_fast_numba(translation_bt, obs_pos, vel_lineare, v_obs, obs_acc, atol)
+    Jpsi_f, Jpsi_g = jacobian_psi_times_fg_fast_numba(
+        translation_bt, obs_pos, vel_lineare, v_obs, obs_acc, atol, e_axis, dv_link_over_L
+    )
 
     # Drift Lie derivative: L_f h = sum_k (dh/dpsi_k) * (dpsi_k/dt)_drift
     Lie_f_h = Jh_psi[0] * Jpsi_f[0] + Jh_psi[1] * Jpsi_f[1] + Jh_psi[2] * (Jpsi_f[2] + a_h) + Jh_psi[3] * Jpsi_f[3]
@@ -564,6 +580,9 @@ def compute_h_and_constraints_numba(
     tc: float = 0.0,
     sigma_psi: np.ndarray = np.zeros(4, dtype=np.float64),
     beta: float = 3.0,
+    r_total: float = 0.0,
+    e_axis: np.ndarray = np.zeros(3, dtype=np.float64),
+    dv_link_over_L: np.ndarray = np.zeros(3, dtype=np.float64),
 ):
     """
     Assemble the linear inequality row and lower bound for the QP joint-acceleration optimization.
@@ -604,7 +623,8 @@ def compute_h_and_constraints_numba(
         vr, vh: Projected velocities along line of sight [m/s]
     """
     h, Lie_f_h, Lie_g_h, d, vr, vh, h_chi, Jh_psi = compute_h_lie_and_grad_numba(
-        translation_bt, obs_pos, vel_lineare, v_obs, Tr, a_s, C, obs_acc, atol, tc
+        translation_bt, obs_pos, vel_lineare, v_obs, Tr, a_s, C, obs_acc, atol, tc,
+        r_total, e_axis, dv_link_over_L
     )
 
     n = Jlin.shape[1]

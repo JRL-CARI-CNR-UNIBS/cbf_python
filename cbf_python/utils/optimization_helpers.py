@@ -64,7 +64,16 @@ def save_data_multiobj(
         weights = [1.0, 1.0, 1.0]
 
     df = study.trials_dataframe()
-    df_success = df[(df["state"] == "COMPLETE") & (df["number"] <= 2000)].copy()
+    df_success = df[df["state"] == "COMPLETE"].copy()
+
+    val_cols = [c for c in df_success.columns if c.startswith("values_")]
+    if not val_cols:
+        val_cols = [c for c in df_success.columns if c in ["value"]]
+
+    if val_cols:
+        valid_mask = df_success[val_cols[0]] < 9.9
+        if valid_mask.sum() >= 2:
+            df_success = df_success[valid_mask].copy()
 
     if df_success.empty or len(df_success) < 2:
         print("Not enough completed trials to normalize and save.")
@@ -76,10 +85,6 @@ def save_data_multiobj(
             return pd.Series(1.0, index=series.index)
         norm = (series - s_min) / (s_max - s_min)
         return 1.0 - norm if minimize else norm
-
-    val_cols = [c for c in df_success.columns if c.startswith("values_")]
-    if not val_cols:
-        val_cols = [c for c in df_success.columns if c in ["value"]]
 
     directions = getattr(study, "directions", None)
     n_objs = len(val_cols)
