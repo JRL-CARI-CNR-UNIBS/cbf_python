@@ -1,0 +1,115 @@
+# ==============================================================================
+# Sharework Cell — HRI Safety & Performance Validation Program Configuration
+#
+# Used by:
+#   - verify_hri_preflight.py
+#   - record_blind_human.py
+#   - run_hri_validation.py
+# ==============================================================================
+
+stations:
+  P1:
+    q_deg: [136.01, -64.24, 87.12, -109.03, 91.04, -137.22]
+    xyz: [0.26, -0.72, 1.44]
+    zone: "left"
+  P2:
+    q_deg: [121.79, -84.01, 113.27, -115.29, 90.02, -122.73]
+    xyz: [0.24, -0.45, 1.44]
+    zone: "left"
+  P3:
+    q_deg: [94.02, -103.57, 131.37, -114.26, 88.15, -95.04]
+    xyz: [0.22, -0.15, 1.44]
+    zone: "center"
+  P4:
+    q_deg: [57.41, -107.55, 134.49, -115.16, 86.40, -58.41]
+    xyz: [0.22, 0.15, 1.44]
+    zone: "center"
+  P5:
+    q_deg: [38.75, -93.11, 123.50, -119.85, 86.03, -39.76]
+    xyz: [0.25, 0.40, 1.44]
+    zone: "right"
+  P6:
+    q_deg: [30.27, -79.39, 108.81, -119.47, 86.00, -31.28]
+    xyz: [0.27, 0.60, 1.44]
+    zone: "right"
+
+controller:
+  use_soft_tube: true
+  lambda_tube: 1.0e5
+  use_capsules: true
+  robot_capsule_radius: 0.025
+  human_capsule_radius: 0.025
+  load_from_csv: true
+  params_filename: "params_csv/best_10_trials_v2.csv"
+  rank: 1
+  dq_scale: 0.25
+  ddq_scale: 0.125
+
+task_manager:
+  robot_goal_pos_tol_rad: 0.02
+  robot_goal_vel_tol_rad_s: 0.05
+  human_arrival_radius_m: 0.15
+  human_arrival_dwell_s: 0.30
+  stall_scaling_thresh: 0.05
+  stall_timeout_s: 3.0
+  shared_goal_radius_m: 0.70
+  min_z_guardrail_m: 1.15
+  max_abs_y_guardrail_m: 0.90
+
+experiments:
+  exp1_blind_replay:
+    description: "Offline replay of recorded non-yielding human skeleton CSV via FakeCommandBridge."
+    use_bridge: false
+    csv_path: "skeleton_vectors/skeleton_vectors_23.csv"
+    duration: 180.0
+    seed: 2026
+    stratified_weights:
+      disjoint: 0.30
+      crossing: 0.35
+      opposing: 0.20
+      shared: 0.15
+
+  exp2a_disjoint:
+    description: "Live disjoint baseline: robot cycles P1<->P2 (-y), operator reaches P5<->P6 (+y)."
+    use_bridge: true
+    duration: 75.0
+    robot_cycle: ["P1", "P2"]
+    human_cycle: ["P5", "P6"]
+
+  exp2b_crossing:
+    description: "Live sweep x reach-in crossing: robot sweeps P1<->P6, operator reaches into P3/P4."
+    use_bridge: true
+    duration: 75.0
+    robot_cycle: ["P1", "P6"]
+    human_cycle: ["P3", "P4"]
+
+  exp2c_intrusion:
+    description: "Live shared-target intrusion: operator holds hand at robot target P3 for 2.5 s."
+    use_bridge: true
+    duration: 100.0
+    robot_cycle: ["P1", "P3"]
+    human_cycle: ["P3", "P6"]
+    human_hold_s: 2.5
+
+  exp2d_redirection:
+    description: "Live sudden redirection: robot sweeps P1->P6, operator redirects from P6 to P3 mid-sweep."
+    use_bridge: true
+    duration: 75.0
+    robot_cycle: ["P1", "P6"]
+    human_initial: "P6"
+    human_redirect: "P3"
+    redirect_trigger_y: -0.25
+
+  exp3_stratified_live:
+    description: "Live continuous 6-station asynchronous collaboration under fixed-seed stratified draws."
+    use_bridge: true
+    duration: 240.0
+    seed: 2026
+    stratified_weights:
+      disjoint: 0.30
+      crossing: 0.35
+      opposing: 0.20
+      shared: 0.15
+
+logging:
+  output_root: "results/hri_validation_program"

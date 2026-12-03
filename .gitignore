@@ -232,3 +232,4 @@ cbf_python_params/
 *.csv
 *.db
 dbs/
+*.html

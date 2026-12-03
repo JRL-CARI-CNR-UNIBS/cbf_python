@@ -1,0 +1,170 @@
+# Sharework Cell — HRI Safety & Performance Validation Program
+
+This guide provides step-by-step instructions to prepare, verify, and execute the three-part Human–Robot Interaction (HRI) validation program on the **Sharework Collaborative Cell** (ceiling-mounted UR10e + ZED 2 / RealSense skeleton tracking) using `BCFOptimalController`.
+
+---
+
+## 1. Overview of the Validation Program
+
+The program evaluates two competing goals:
+1. **Physical Safety:** Keeping the UR10e links (`forearm_link`, `wrist_1_link`, `wrist_2_link`, `tool0`) separated from the human operator under real sensing latency (`Tr = 0.15 s`) and uncooperative human motion.
+2. **Nominal Productivity:** Avoiding unnecessary slowdowns when the operator works outside the robot's path.
+
+It is organized into three experiments:
+- **Experiment 1 — Offline "Blind Human" Replay (`exp1_blind_replay`):** Replays authentic human reaches (recorded while the robot was parked) against `optimal` (CBF ON) and `nominal` (CBF OFF) controllers. Eliminates human dodging bias and provides exact A/B repeatability.
+- **Experiment 2 — Controlled Live Stress Tests (`exp2a`–`exp2d`):** Four scripted live scenarios isolating disjoint tracking, sweep-versus-reach crossings, shared-target intrusion, and sudden mid-reach redirection.
+- **Experiment 3 — Continuous 6-Station Asynchronous Collaboration (`exp3_stratified_live`):** A 4-minute continuous task where human and robot move asynchronously across six workbench stations (`P1`–`P6`) under a balanced, fixed-seed schedule (`30%` disjoint, `35%` crossing, `20%` opposing, `15%` shared target).
+
+---
+
+## 2. Files Added
+
+| File | Purpose |
+| --- | --- |
+| [config/hri_validation_program.yaml](config/hri_validation_program.yaml) | Station coordinates (`P1`–`P6`), controller overrides, tolerances, and experiment definitions. |
+| [cbf_python/utils/waypoint_task_manager.py](cbf_python/utils/waypoint_task_manager.py) | Stratified/scripted schedule generator, bumpless segment planner, ZED arrival detector, and CSV summary writer. |
+| [cbf_python/examples/verify_hri_preflight.py](cbf_python/examples/verify_hri_preflight.py) | Pre-flight joint-limit, Pinocchio 3D collision check (42 trajectories), and optional read-only ROS 2 topic check. |
+| [cbf_python/examples/record_blind_human.py](cbf_python/examples/record_blind_human.py) | Records a non-yielding 6-station human skeleton CSV while the UR10e is parked/off. |
+| [cbf_python/examples/run_hri_validation.py](cbf_python/examples/run_hri_validation.py) | Main runner for Experiments 1, 2A–2D, and 3 (both `--sim` offline and live hardware). |
+
+---
+
+## 3. Environment Setup
+
+Run all commands from the repository root with the ROS 2 Jazzy environment and Python virtualenv sourced:
+
+```bash
+cd /home/galileo/projects/cbf_ws/cbf_python
+source /opt/ros/jazzy/setup.bash
+source /home/galileo/projects/python_venv/galileo_env/bin/activate
+```
+
+*(If running via `ros2 run` or installed console scripts after pulling changes, rebuild/install the editable package first: `pip install -e . --no-deps` or `colcon build --packages-select cbf_python`.)*
+
+---
+
+## 4. Physical Workbench Setup (`P1`–`P6`)
+
+Place 6 clearly numbered visual markers (tape or LEDs) along the Sharework workbench (`table_0` / `rail_0`), facing the operator standing area (`x > 0.65 m`):
+
+| Station | Zone | World `(x, y, z)` [m] | Robot Joint Target `[deg]` |
+| --- | --- | --- | --- |
+| **P1** | Left (`-y`) | `(0.26, -0.72, 1.44)` | `[136.01, -64.24, 87.12, -109.03, 91.04, -137.22]` |
+| **P2** | Left (`-y`) | `(0.24, -0.45, 1.44)` | `[121.79, -84.01, 113.27, -115.29, 90.02, -122.73]` |
+| **P3** | Center | `(0.22, -0.15, 1.44)` | `[94.02, -103.57, 131.37, -114.26, 88.15, -95.04]` |
+| **P4** | Center | `(0.22, +0.15, 1.44)` | `[57.41, -107.55, 134.49, -115.16, 86.40, -58.41]` |
+| **P5** | Right (`+y`) | `(0.25, +0.40, 1.44)` | `[38.75, -93.11, 123.50, -119.85, 86.03, -39.76]` |
+| **P6** | Right (`+y`) | `(0.27, +0.60, 1.44)` | `[30.27, -79.39, 108.81, -119.47, 86.00, -31.28]` |
+
+---
+
+## 5. Mandatory Pre-Flight Verification
+
+### Step 5.1 — Offline Kinematics & Collision Check
+Verify all joint limits and all 42 `SegmentedJointTrap` transitions (`30` station pairs + `12` `HOME` transitions) clear `rail_0` (`z = 1.015 m`) and portal columns:
+
+```bash
+python -m cbf_python.examples.verify_hri_preflight
+```
+
+Expected output: `PRE-FLIGHT RESULT: PASS` with exit code `0`.
+
+### Step 5.2 — Live ROS 2 Topic Check (Before Hardware Runs)
+With the UR10e driver, `forward_position_controller`, ZED 2, and RealSense nodes running (the script does **not** send any robot motion commands):
+
+```bash
+python -m cbf_python.examples.verify_hri_preflight --check-ros
+```
+
+Verify both `/joint_states` and live human keypoints report `[PASS]`.
+
+### Step 5.3 — Offline Dry-Run (`--sim`)
+Before moving the physical robot, verify any live experiment safely in Meshcat using `FakeCommandBridge`:
+
+```bash
+python -m cbf_python.examples.run_hri_validation --exp exp2b_crossing --sim --duration 20
+python -m cbf_python.examples.run_hri_validation --exp exp3_stratified_live --sim --duration 30
+```
+
+---
+
+## 6. Executing the Experiments
+
+### Experiment 1 — Blind-Human Replay (Offline)
+
+1. **Park / power off the UR10e.** Start only the ZED 2 / RealSense tracking nodes.
+2. **Record non-yielding human motion (3 min):** The operator stands in front of the workbench and reaches smoothly to each cued station `P1`–`P6` printed in the terminal:
+   ```bash
+   python -m cbf_python.examples.record_blind_human --duration 180 --seed 2026
+   ```
+   Note the printed output path (e.g. `cbf_python/skeleton_vectors/blind_human_<timestamp>.csv`).
+3. **Replay against both controllers (world-frame auto-detected):**
+   ```bash
+   python -m cbf_python.examples.run_hri_validation --exp exp1_blind_replay --controller optimal --csv cbf_python/skeleton_vectors/blind_human_<timestamp>.csv --no-viz
+   python -m cbf_python.examples.run_hri_validation --exp exp1_blind_replay --controller nominal --csv cbf_python/skeleton_vectors/blind_human_<timestamp>.csv --no-viz
+   ```
+   *(If you omit `--csv`, it replays the default `skeleton_vectors/skeleton_vectors_23.csv` using the camera extrinsics in `config/bridges.yaml`.)*
+
+---
+
+### Experiment 2 — Controlled Live Stress Tests (`2A`–`2D`)
+
+**Safety Requirements:**
+- Keep the physical **E-Stop** in the test supervisor's hand at all times.
+- Confirm UR10e Polyscope safety planes are active around `table_0` (`z = 0.895 m`), `rail_0` (`z = 1.015 m`), and columns (`y = ±1.06 m`), as `BCFOptimalController` currently enforces human CBFs and joint bounds without static table/column CBF planes.
+- Never run `--controller nominal` on real hardware (the runner explicitly blocks it).
+
+Run each scenario (5 repeats ≈ 75–100 s):
+
+1. **Exp 2A — Disjoint Nominal Baseline (`75 s`):**
+   ```bash
+   python -m cbf_python.examples.run_hri_validation --exp exp2a_disjoint
+   ```
+   *Operator task:* Stand at the `+y` end of the table and reach smoothly between `P5` and `P6` (robot cycles `P1 ↔ P2` at `-y`).
+
+2. **Exp 2B — Lateral Sweep × Reach-In Crossing (`75 s`):**
+   ```bash
+   python -m cbf_python.examples.run_hri_validation --exp exp2b_crossing
+   ```
+   *Operator task:* Stand near center and reach straight inward (`-x`) toward `P3` or `P4` as cued while the robot sweeps `P1 ↔ P6`.
+
+3. **Exp 2C — Shared-Target Intrusion (`100 s`):**
+   ```bash
+   python -m cbf_python.examples.run_hri_validation --exp exp2c_intrusion
+   ```
+   *Operator task:* Reach to `P3` when cued, hold your hand steady at `P3` for `2.5 s` while the robot attempts to reach `P3`, then withdraw when cued to `P6`.
+
+4. **Exp 2D — Sudden Mid-Reach Redirection (`75 s`):**
+   ```bash
+   python -m cbf_python.examples.run_hri_validation --exp exp2d_redirection
+   ```
+   *Operator task:* Start reaching toward `P6`; the moment the terminal prints `[REDIRECTION TRIGGER]` (as the robot crosses `y = -0.25 m`), immediately redirect your hand to `P3`.
+
+---
+
+### Experiment 3 — Continuous 6-Station Collaboration (`240 s`)
+
+Position the operator monitor so the operator sees **only** the `>>> OPERATOR CUE: REACH TO [Px] <<<` terminal (or a separate SSH/terminal window tailing cues) and **cannot** see the robot's target station.
+
+```bash
+python -m cbf_python.examples.run_hri_validation --exp exp3_stratified_live --duration 240 --seed 2026
+```
+
+- Every time the operator's hand dwells within `0.15 m` of the cued station for `0.30 s`, a new station cue is printed immediately.
+- If you compare multiple parameter sets (`config/hri_validation_program.yaml`), keep `--seed 2026` identical across runs.
+
+---
+
+## 7. Output Files & Interpretation
+
+Each run creates a timestamped directory under `results/hri_validation_program/<exp>_<controller>_<mode>_<timestamp>/`:
+
+- `run_metadata.yaml`: Exact parameters, seed, controller mode, and duration.
+- `raw_500hz.csv`: Full 500 Hz trace (`t_s, episode_id, P_r_goal, P_h_goal, h_min_m, d_min_m, scaling, eps_norm_rad, ee_x, ee_y, ee_z, unfeasible, solve_ms`).
+- `episodes_summary.csv`: One row per completed robot transition:
+  - `scenario_class`: `disjoint`, `crossing`, `opposing`, or `shared`
+  - `time_ratio`: `T_actual_s / T_nom_s` (expected `≈ 1.00` on `disjoint` episodes)
+  - `h_min_m`: Minimum barrier margin during the episode (must be `>= 0.0` for safety)
+  - `max_eps_rad`: Peak soft-tube retreat norm
+  - `unfeasible_steps`: Count of QP fallback steps (expected `0`)
+  - `outcome`: `COMPLETED`, `SHARED_GOAL_YIELD`, `DEADLOCK`, or `TRUNCATED`
