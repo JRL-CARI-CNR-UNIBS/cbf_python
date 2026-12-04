@@ -1,20 +1,41 @@
 """
-Standalone ROS 2 data logger node for the Sharework HRI Validation Program.
+Standalone ROS 2 Data Logger Node for the Sharework HRI Validation Program
+==========================================================================
 
-Subscribes to robot state (/joint_states), controller outputs, and experiment
-metadata/episodes, writing all 7 CSV files + run_metadata.yaml into a
-timestamped directory whenever test_start=True is received and closing them
-cleanly when test_start=False is received.
+What this script does
+---------------------
+Runs as an independent ROS 2 process that records real robot `/joint_states`
+and all CBF controller / experiment telemetry topics to CSV files, keeping all
+disk I/O completely decoupled from the 500 Hz control loop.
 
-Files written per run (<output_dir>/<run_label>_<YYYYMMDD_HHMMSS>/):
-  - run_metadata.yaml
-  - joint_states_<ts>.csv         (real /joint_states by name, msg.header.stamp)
-  - reference_trajectory_<ts>.csv (from joint_target)
-  - commanded_joints_<ts>.csv     (from joint_command)
-  - cbf_results_<ts>.csv          (from cbf_output)
-  - human_positions_<ts>.csv      (from human_pos_keypoints)
-  - ctrl_status_<ts>.csv          (from controller_status)
-  - episodes_summary_<ts>.csv     (from hri_episode_summary)
+How it works
+------------
+- Subscribes to `test_start` (`Bool`, TRANSIENT_LOCAL) and `hri_run_metadata`
+  (`String` JSON, TRANSIENT_LOCAL) to automatically start and stop recordings
+  across consecutive experiment runs without restarting this node.
+- When `test_start=True` arrives, creates a timestamped directory under
+  `--output-dir` (`<exp>_<controller>_<mode>_<YYYYMMDD_HHMMSS>/`), saves
+  `run_metadata.yaml`, and opens 7 CSV files:
+    1. `joint_states_<ts>.csv`: real `/joint_states` mapped by joint name,
+       timestamped with `msg.header.stamp` and finite-difference acceleration.
+    2. `reference_trajectory_<ts>.csv`: nominal planner reference (`joint_target`).
+    3. `commanded_joints_<ts>.csv`: CBF-filtered command (`joint_command`).
+    4. `cbf_results_<ts>.csv`: barrier margins, EE pose/vel, scaling (`cbf_output`).
+    5. `human_positions_<ts>.csv`: 3D human keypoints (`human_pos_keypoints`).
+    6. `ctrl_status_<ts>.csv`: numeric feasibility status (`controller_status`).
+    7. `episodes_summary_<ts>.csv`: per-episode KPIs (`hri_episode_summary`).
+- When `test_start=False` arrives (or on Ctrl+C), flushes and closes all CSVs.
+
+How to use it
+-------------
+Start this node in **Terminal 1** and leave it running while executing
+experiments with `run_hri_validation.py` in **Terminal 2**:
+
+    cd /home/galileo/projects/cbf_ws/cbf_python
+    source /opt/ros/jazzy/setup.bash
+    source /home/galileo/projects/python_venv/galileo_env/bin/activate
+
+    python -m cbf_python.examples.hri_logger_node --output-dir results/hri_validation_program
 """
 
 from __future__ import annotations
@@ -65,6 +86,7 @@ class HriLoggerNode(Node):
         self.joint_names = list(joint_names)
         self.dof = len(self.joint_names)
 
+        # Mutex protecting file handles and state across ROS callback invocations
         self._lock = threading.Lock()
         self._active = False
         self._run_dir: Optional[Path] = None
@@ -74,11 +96,15 @@ class HriLoggerNode(Node):
         self._writers: Dict[str, Any] = {}
         self._ep_writer: Optional[csv.DictWriter] = None
 
+        # Previous velocity & timestamp for computing joint_states finite-diff acceleration
         self._prev_js_vel: Optional[List[float]] = None
         self._prev_js_t: Optional[float] = None
         self._msg_counts: Dict[str, int] = {}
 
-        # QoS profiles
+        # QoS profiles:
+        # - RELIABLE + TRANSIENT_LOCAL for start/stop and metadata
+        # - BEST_EFFORT + VOLATILE + depth=1000 for high-rate 500 Hz streams
+        #   (compatible with both BEST_EFFORT sim publishers and RELIABLE robot drivers)
         qos_start = QoSProfile(
             history=HistoryPolicy.KEEP_LAST,
             depth=10,
@@ -120,9 +146,11 @@ class HriLoggerNode(Node):
 
     @staticmethod
     def _stamp_sec(msg: JointState) -> float:
+        """Convert ROS header.stamp to floating-point seconds."""
         return float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
 
     def _open_run_files(self) -> None:
+        """Create run directory, write run_metadata.yaml, and open all 7 CSV files."""
         ts_dir = datetime.now().strftime("%Y%m%d_%H%M%S")
         ts_file = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
 
@@ -174,7 +202,7 @@ class HriLoggerNode(Node):
         self.get_logger().info(f"Recording started -> {run_dir}")
 
     def close_run_files(self) -> None:
-        """Flush and close any open CSV files."""
+        """Flush and close any open CSV files (thread-safe)."""
         with self._lock:
             self._close_run_files_locked()
 
@@ -195,7 +223,7 @@ class HriLoggerNode(Node):
             self.get_logger().info(f"Recording stopped ({self._run_dir}) | rows={self._msg_counts}")
             self._run_dir = None
 
-    # ---- Callbacks ----
+    # ---- ROS 2 Subscription Callbacks ----
     def _on_metadata(self, msg: String) -> None:
         try:
             data = json.loads(msg.data)
@@ -215,6 +243,7 @@ class HriLoggerNode(Node):
                 self._close_run_files_locked()
 
     def _on_joint_states(self, msg: JointState) -> None:
+        """Record actual /joint_states mapped by UR10e joint name."""
         if not msg.position:
             return
         with self._lock:
@@ -222,6 +251,7 @@ class HriLoggerNode(Node):
                 return
             t = self._stamp_sec(msg)
 
+            # Match joints by name so driver joint ordering differences cannot scramble columns
             if msg.name:
                 name_to_idx = {n: idx for idx, n in enumerate(msg.name)}
                 indices = [name_to_idx.get(jn, None) for jn in self.joint_names]
@@ -235,6 +265,7 @@ class HriLoggerNode(Node):
                 pos = [float(msg.position[i]) for i in range(self.dof)]
                 vel = [float(msg.velocity[i]) if i < len(msg.velocity) else 0.0 for i in range(self.dof)]
 
+            # Compute finite-difference joint acceleration from consecutive timestamps
             if self._prev_js_vel is None or self._prev_js_t is None:
                 acc = [0.0] * self.dof
             else:
@@ -254,6 +285,7 @@ class HriLoggerNode(Node):
             self._msg_counts["joint_states"] += 1
 
     def _write_joint_traj_msg(self, key: str, msg: JointState) -> None:
+        """Write a JointState message (position, velocity, effort=acc) to a CSV writer."""
         if len(msg.position) < self.dof:
             return
         with self._lock:

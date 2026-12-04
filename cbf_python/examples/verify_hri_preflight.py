@@ -1,13 +1,44 @@
 """
-Pre-flight verification script for the Sharework HRI Validation Program.
+Pre-Flight Safety & Kinematics Verification for the Sharework HRI Program
+=========================================================================
 
-Checks:
-  1. Joint limits and static cell collisions for HOME and all stations P1-P6.
-  2. All 30 ordered (P_i -> P_j) and 12 (HOME <-> P_i) SegmentedJointTrap transitions
-     against the Sharework URDF collision model (reporting min height above rail_0).
-  3. Optional (--check-ros) read-only check of live /joint_states and obstacle topics.
+What this script does
+---------------------
+Validates before any live robot run that:
+  1. The HOME configuration and all six workbench stations (P1-P6) lie within
+     UR10e joint limits and do not collide with Sharework cell geometry.
+  2. All 42 single-segment trapezoidal transitions (30 ordered P_i -> P_j pairs
+     plus 12 HOME <-> P_i homing/exit moves) remain collision-free and keep
+     `tool0` above the workbench fixture rail (`rail_0` top = 1.015 m).
+  3. Optionally (`--check-ros`), verifies read-only that `/joint_states` and
+     live human skeleton topics are actively publishing in ROS 2.
 
-Exit code is 0 iff all checks pass.
+How it works
+------------
+- Loads the UR10e + Sharework cell model via `sharework.loadSharework()` and
+  reads station joint targets and scaling factors from `config/hri_validation_program.yaml`.
+- Builds Pinocchio collision pairs between every UR10e link and static physical
+  obstacles (table, rail, columns, walls, ZED mount), ignoring virtual walls and
+  the base mounting cursor.
+- Samples each `SegmentedJointTrap` trajectory at 25 points and calls
+  `pin.computeCollisions(..., stopAtFirstCollision=True)` plus forward kinematics
+  for `tool0` and `forearm_link`.
+- When `--check-ros` is passed, creates a read-only `JointStateCommandBridge`
+  without switching controllers or sending any commands.
+
+How to use it
+-------------
+Activate ROS 2 Jazzy + virtualenv, then run from the repo root:
+
+    cd /home/galileo/projects/cbf_ws/cbf_python
+    source /opt/ros/jazzy/setup.bash
+    source /home/galileo/projects/python_venv/galileo_env/bin/activate
+
+    # 1. Offline kinematics & collision check (exit code 0 = PASS)
+    python -m cbf_python.examples.verify_hri_preflight
+
+    # 2. Also verify live ROS 2 /joint_states and human tracking topics
+    python -m cbf_python.examples.verify_hri_preflight --check-ros
 """
 
 from __future__ import annotations
@@ -28,11 +59,18 @@ from cbf_python.utils.simulation_helpers import HOME, UR10E_JOINTS, compute_ee_p
 from cbf_python.utils.waypoint_task_manager import load_stations
 
 
+# Height of the top surface of rail_0 in Sharework world frame [m]
 RAIL_TOP_Z = 1.015
+# Geometry objects excluded from UR10e-vs-environment collision checking:
+#   - ur10e*: robot's own links (we only check robot vs environment)
+#   - virtual_wall*: workspace bounding planes
+#   - cursor*: the overhead mount attached directly to the UR10e base
+#   - robotiq/rq_connector*: gripper hardware attached to the wrist
 IGNORED_ENV_SUBSTRINGS = ("ur10e", "virtual_wall", "cursor", "robotiq", "rq_connector")
 
 
 def _setup_collision_pairs(cmodel: pin.GeometryModel) -> pin.GeometryData:
+    """Register Pinocchio collision pairs between UR10e links and physical cell structures."""
     cmodel.removeAllCollisionPairs()
     ur_geoms = [i for i, g in enumerate(cmodel.geometryObjects) if "ur10e" in g.name]
     env_geoms = [
@@ -56,6 +94,7 @@ def _check_config_state(
     tid: int,
     fid: int,
 ) -> Tuple[bool, str]:
+    """Check joint bounds, static collision, and rail clearance for a single pose q."""
     in_limits = bool(
         np.all(q >= model.lowerPositionLimit) and np.all(q <= model.upperPositionLimit)
     )
@@ -87,6 +126,7 @@ def _check_transition(
     fid: int,
     n_samples: int = 25,
 ) -> Tuple[bool, float, float, str]:
+    """Sample a single-segment SegmentedJointTrap transition and check collisions/clearance."""
     planner = SegmentedJointTrap(Dq_max=dq_max, DDq_max=ddq_max)
     planner.addWayPoint(q_a)
     planner.addWayPoint(q_b)
@@ -113,6 +153,7 @@ def _check_transition(
 
 
 def _check_ros_streams(cfg_file: str) -> bool:
+    """Connect read-only to ROS 2 to verify /joint_states and obstacle topics are alive."""
     import rclpy
     from cbf_python.bridges.joint_bridge import JointStateCommandBridge
 
@@ -121,6 +162,7 @@ def _check_ros_streams(cfg_file: str) -> bool:
     target_name = jb_cfg.get("target_name", "ur10e_wrist_3_joint")
     threshold = float(jb_cfg.get("threshold", 1.1))
 
+    # Instantiate bridge strictly to read subscriptions; never switch controllers here
     bridge = JointStateCommandBridge(ordered_joint_names=UR10E_JOINTS, threshold=threshold)
     ok_all = True
     try:
@@ -154,6 +196,7 @@ def main() -> None:
     defaults = load_yaml("controller_defaults.yaml")
     stations = load_stations(prog_cfg)
 
+    # Apply the exact same velocity/acceleration scaling used by run_hri_validation.py
     ctrl_over = prog_cfg.get("controller", {})
     dq_scale = float(ctrl_over.get("dq_scale", 0.25))
     ddq_scale = float(ctrl_over.get("ddq_scale", 0.125))
@@ -187,6 +230,7 @@ def main() -> None:
     min_forearm_z_global = math.inf
     total_checked = 0
 
+    # Check all 30 ordered station-to-station transitions (P_i -> P_j, i != j)
     for a in names:
         for b in names:
             if a == b:
@@ -201,6 +245,7 @@ def main() -> None:
             if not ok:
                 failures.append(detail)
 
+    # Check all 12 homing/exit transitions (HOME <-> P_i)
     for a in names:
         for src_name, src_q, dst_name, dst_q in [
             ("HOME", HOME, a, stations[a].q_rad),

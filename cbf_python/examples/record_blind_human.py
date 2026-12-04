@@ -1,9 +1,38 @@
 """
-Blind-human skeleton recorder for Experiment 1 (Sharework HRI Validation Program).
+Blind-Human Skeleton Recorder for Experiment 1 (Sharework HRI Program)
+======================================================================
 
-Connects read-only to ROS 2 human tracking (ZED / RealSense via JointStateCommandBridge)
-while the UR10e is parked/off, displays randomized station cues (P1-P6) to the operator,
-and saves world-frame keypoints in a PoseReader-compatible CSV file.
+What this script does
+---------------------
+Records authentic, non-yielding ("blind") human reaching trajectories across
+the six workbench stations (P1-P6) while the UR10e robot is parked or powered
+off. The resulting CSV is replayed offline in Experiment 1 (`exp1_blind_replay`)
+to verify controller safety without human compliance/dodging bias.
+
+How it works
+------------
+1. Opens a read-only `JointStateCommandBridge` strictly to subscribe to live
+   ZED / RealSense human skeleton keypoints in the Sharework `world` frame
+   (it never switches robot controllers or sends any joint commands).
+2. Prompts the operator in the terminal (`>>> REACH TO [Px] <<<`) using a
+   deterministic random sequence across P1-P6.
+3. Advances automatically to the next cue once any skeleton keypoint dwells
+   within `human_arrival_radius_m` of the cued station for
+   `human_arrival_dwell_s` seconds (with a 6.0 s timeout fallback so recording
+   never stalls).
+4. Writes all sampled positions, velocities, and accelerations at `--hz` (default
+   60 Hz) to a `PoseReader`-compatible CSV tagged with `is_world_frame=1` so
+   `run_hri_validation.py` automatically skips extra camera-to-world transforms.
+
+How to use it
+-------------
+Ensure the UR10e is parked/powered off and only ZED/RealSense nodes are running:
+
+    cd /home/galileo/projects/cbf_ws/cbf_python
+    source /opt/ros/jazzy/setup.bash
+    source /home/galileo/projects/python_venv/galileo_env/bin/activate
+
+    python -m cbf_python.examples.record_blind_human --duration 180 --seed 2026
 """
 
 from __future__ import annotations
@@ -30,6 +59,7 @@ stop_event = threading.Event()
 
 
 def _sigint_handler(signum: int, frame: object) -> None:
+    """Handle Ctrl+C gracefully so already-captured frames are flushed to CSV."""
     print("\nStopping recording...")
     stop_event.set()
 
@@ -62,6 +92,7 @@ def main() -> None:
 
     signal.signal(signal.SIGINT, _sigint_handler)
 
+    # Read-only bridge used purely to receive TF-transformed world-frame skeleton keypoints
     bridge = JointStateCommandBridge(ordered_joint_names=UR10E_JOINTS, threshold=1.1)
     rng = np.random.default_rng(args.seed)
     station_names = sorted(stations.keys())
@@ -87,11 +118,14 @@ def main() -> None:
             if t_rel >= args.duration:
                 break
 
+            # Fetch latest valid world-frame obstacle keypoints from ZED/RealSense
             obs_p, obs_v, obs_a = bridge.getObstacles(max_age_sec=0.5)
             k = obs_p.shape[0]
             if k > max_kp:
                 max_kp = k
 
+            # Include is_world_frame=1 (ignored by PoseReader's _x/_y/_z parser,
+            # detected by run_hri_validation.py to skip T_wc camera transformation).
             row = {"time": round(t_rel, 5), "is_world_frame": 1}
             for i in range(k):
                 row[f"keypoint{i:02d}_x"] = float(obs_p[i, 0])
@@ -106,7 +140,7 @@ def main() -> None:
             if k > 0:
                 rows.append(row)
 
-            # Check arrival at cued station (with 6.0 s fallback cue advance)
+            # Check whether the operator's hand reached the cued station (6.0 s fallback)
             cue_elapsed += dt
             target_xyz = stations[curr_target].xyz
             arrived = False

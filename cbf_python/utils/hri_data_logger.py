@@ -1,17 +1,47 @@
 """
-ROS 2 topic publisher bundle and shared CSV schemas for the Sharework HRI Validation Program.
+ROS 2 Telemetry Publisher Bundle & Shared CSV Schemas for HRI Validation
+=======================================================================
 
-Decouples the 500 Hz control loop from disk I/O by publishing telemetry topics
-consumed by the standalone hri_logger_node (or legacy C++ TrajectoryLoggerNode):
-  - test_start            (std_msgs/Bool)
-  - hri_run_metadata      (std_msgs/String JSON)
-  - joint_target          (sensor_msgs/JointState)
-  - joint_command         (sensor_msgs/JointState)
-  - joint_states          (sensor_msgs/JointState, ONLY in offline sim when no robot driver runs)
-  - cbf_output            (std_msgs/Float64MultiArray)
-  - human_pos_keypoints   (std_msgs/Float64MultiArray)
-  - controller_status     (std_msgs/Float64MultiArray)
-  - hri_episode_summary   (std_msgs/String JSON)
+What this module does
+---------------------
+Provides the ROS 2 topic publisher (`HriTopicPublisher`) and shared CSV column
+header definitions used by both `run_hri_validation.py` and the standalone
+`hri_logger_node.py`. By publishing telemetry over ROS 2 topics rather than
+writing files inside the control loop, the 500 Hz controller never blocks on
+disk I/O.
+
+How it works
+------------
+- Defines the exact CSV column schemas matching the legacy C++
+  `TrajectoryLoggerNode` (`joint_states`, `reference_trajectory`, `cbf_results`,
+  `human_positions`, `ctrl_status`) plus `commanded_joints`.
+- Encodes controller status strings (`FEASIBLE`, `UNFEASIBLE`, `RECOVERING`) as
+  numeric values (`0.0`, `1.0`, `2.0`) for `Float64MultiArray` logging.
+- `HriTopicPublisher` wraps `TestStartPublisher`, `JointTargetPublisher`, and
+  `DoubleArrayPublisher` (all running on the background `_AsyncPublishBus`) plus
+  a reliable JSON node for `hri_run_metadata` and `hri_episode_summary`.
+- When `publish_sim_joint_states=True` (offline `--sim` / `exp1` only), it also
+  publishes simulated robot states on `/joint_states`; in live hardware runs,
+  it leaves `/joint_states` untouched so the logger records the real UR10e driver.
+
+How to use it
+-------------
+Used internally by `run_hri_validation.py` and `hri_logger_node.py`:
+
+    from cbf_python.utils.hri_data_logger import HriTopicPublisher
+
+    pub = HriTopicPublisher(
+        joint_names=UR10E_JOINTS,
+        n_human_keypoints=20,
+        publish_sim_joint_states=(not use_bridge),
+        enabled=True,
+    )
+    pub.start(run_metadata)
+    # inside 500 Hz loop:
+    pub.publish_step(...)
+    # on episode completion & shutdown:
+    pub.publish_episode(ep_row)
+    pub.close()
 """
 
 from __future__ import annotations
@@ -34,6 +64,7 @@ from cbf_python.utils.publishers import (
 )
 
 
+# Numeric mapping stored in ctrl_status_<ts>.csv and run_metadata.yaml
 STATUS_ENCODING: Dict[str, float] = {
     "FEASIBLE": 0.0,
     "UNFEASIBLE": 1.0,
@@ -47,6 +78,7 @@ def encode_controller_status(status: str) -> float:
 
 
 def joint_states_header(dof: int) -> List[str]:
+    """Column header for actual robot /joint_states (19 cols for 6-DoF)."""
     cols = ["time"]
     for i in range(dof):
         cols.extend([f"joint_{i}_pos", f"joint_{i}_vel", f"joint_{i}_acceleration"])
@@ -54,6 +86,7 @@ def joint_states_header(dof: int) -> List[str]:
 
 
 def reference_trajectory_header(dof: int) -> List[str]:
+    """Column header for nominal planner reference joint_target (19 cols)."""
     cols = ["time"]
     for i in range(dof):
         cols.extend([
@@ -65,6 +98,7 @@ def reference_trajectory_header(dof: int) -> List[str]:
 
 
 def commanded_joints_header(dof: int) -> List[str]:
+    """Column header for CBF-filtered joint_command (19 cols)."""
     cols = ["time"]
     for i in range(dof):
         cols.extend([
@@ -76,6 +110,7 @@ def commanded_joints_header(dof: int) -> List[str]:
 
 
 def cbf_results_header() -> List[str]:
+    """Column header matching legacy TrajectoryLoggerNode cbf_results.csv (13 cols)."""
     return [
         "time",
         "h_min",
@@ -94,6 +129,7 @@ def cbf_results_header() -> List[str]:
 
 
 def human_positions_header(n_keypoints: int) -> List[str]:
+    """Column header for 3D skeleton keypoints (61 cols for 20 keypoints)."""
     cols = ["time"]
     for i in range(n_keypoints):
         cols.extend([
@@ -105,6 +141,7 @@ def human_positions_header(n_keypoints: int) -> List[str]:
 
 
 def ctrl_status_header() -> List[str]:
+    """Column header for numeric controller status (2 cols)."""
     return ["time", "status"]
 
 
@@ -113,6 +150,7 @@ class _JsonBridgePublisher(Node):
 
     def __init__(self, node_name: str = "hri_json_meta_pub") -> None:
         super().__init__(node_name)
+        # TRANSIENT_LOCAL ensures metadata arrives even if logger matches slightly late
         qos_meta = QoSProfile(
             history=HistoryPolicy.KEEP_LAST,
             depth=5,
@@ -201,6 +239,7 @@ class HriTopicPublisher:
                 self._pub_json,
             ]
 
+            # Only publish /joint_states in offline simulation; live runs use real robot driver
             if self.publish_sim_joint_states:
                 self._pub_sim_joint_states = JointTargetPublisher(
                     topic="joint_states",
@@ -211,6 +250,7 @@ class HriTopicPublisher:
 
     @staticmethod
     def _flush_bus() -> None:
+        """Block briefly until the async publisher worker drains queued messages."""
         try:
             get_global_bus()._queue.join()
         except Exception:
@@ -222,6 +262,7 @@ class HriTopicPublisher:
             return
         if self._pub_json is not None:
             self._pub_json.publish_metadata(metadata)
+        # Allow metadata to arrive before test_start=True triggers folder creation
         time.sleep(0.05)
         if self._pub_test_start is not None:
             self._pub_test_start.publish_once(True)
@@ -229,6 +270,7 @@ class HriTopicPublisher:
         time.sleep(0.15)
 
     def _format_human_keypoints(self, obs_pos: Optional[np.ndarray]) -> List[float]:
+        """Pad or truncate obstacle keypoints to a fixed 3*n_human_keypoints list."""
         out: List[float] = []
         n_rows = 0 if obs_pos is None else int(obs_pos.shape[0]) if obs_pos.ndim == 2 else 0
         for i in range(self.n_human_keypoints):
@@ -271,6 +313,7 @@ class HriTopicPublisher:
         if self._pub_sim_joint_states is not None:
             self._pub_sim_joint_states.publish_once(t, cmd_q, cmd_dq, cmd_ddq)
 
+        # DoubleArrayPublisher sends data verbatim, so prepend time t to each payload
         if self._pub_cbf_out is not None:
             cbf_payload = [
                 float(t),
@@ -312,6 +355,7 @@ class HriTopicPublisher:
         if not self.enabled:
             return
 
+        # Drain step/episode queues before emitting test_start=False so nothing is dropped
         self._flush_bus()
         time.sleep(0.05)
         if self._pub_test_start is not None:

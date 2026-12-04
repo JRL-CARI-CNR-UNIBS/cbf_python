@@ -1,13 +1,63 @@
 """
-Main experiment runner for the Sharework HRI Safety & Performance Validation Program.
+Main Experiment Runner for the Sharework HRI Validation Program
+================================================================
 
-Supports:
-  - exp1_blind_replay     : Offline replay via FakeCommandBridge (optimal or nominal)
-  - exp2a_disjoint        : Live disjoint nominal baseline (P1<->P2 vs P5<->P6)
-  - exp2b_crossing        : Live lateral sweep x reach-in crossing
-  - exp2c_intrusion       : Live shared-target intrusion (P_h == P_r)
-  - exp2d_redirection     : Live sudden mid-reach human redirection
-  - exp3_stratified_live  : Live continuous 6-station stratified asynchronous collaboration
+What this script does
+---------------------
+Executes all six experiments of the Sharework Human-Robot Interaction (HRI)
+safety and performance validation suite using `BCFOptimalController` at 500 Hz,
+in either offline simulation (`FakeCommandBridge`) or live hardware
+(`JointStateCommandBridge`), while publishing telemetry to the standalone
+`hri_logger_node`.
+
+Supported experiments (`--exp`):
+  - `exp1_blind_replay`    : Offline replay of recorded non-yielding human CSVs.
+  - `exp2a_disjoint`       : Live disjoint baseline (robot P1<->P2, human P5<->P6).
+  - `exp2b_crossing`       : Live lateral sweep x center reach-in crossing.
+  - `exp2c_intrusion`      : Live shared-target intrusion (P_h == P_r = P3).
+  - `exp2d_redirection`    : Live sudden mid-sweep human redirection (P6 -> P3).
+  - `exp3_stratified_live` : Live continuous 6-station asynchronous collaboration.
+
+How it works
+------------
+1. Loads `config/hri_validation_program.yaml`, `controller_defaults.yaml`, and
+   `bridges.yaml`, then instantiates `BCFOptimalController` (with capsule CBFs,
+   soft trajectory tube, and Optuna-tuned weights from `best_10_trials_v2.csv`).
+2. Blocks `--controller nominal` (CBF OFF) whenever `use_bridge=True` as a hard
+   safety interlock against running unfiltered trajectories on hardware.
+3. Connects either `JointStateCommandBridge` (live ROS 2 UR10e + ZED/RealSense)
+   or `FakeCommandBridge` (auto-detecting `is_world_frame` CSVs vs. camera-frame
+   CSVs needing `T_wc`), then safely homes the robot to `HOME`.
+4. Runs the 500 Hz control loop:
+   - Evaluates the active `SegmentedJointTrap` nominal law and solves the CBF-QP.
+   - Sends `out["q"]` to the robot/sim bridge and checks static cell envelope
+     guardrails (`z >= 1.15 m`, `|y| <= 0.90 m`).
+   - Publishes step telemetry via `HriTopicPublisher` (`joint_target`,
+     `joint_command`, `cbf_output`, `human_pos_keypoints`, `controller_status`,
+     plus simulated `/joint_states` when offline).
+   - Updates `WaypointTaskManager` for human dwell arrival, robot settlement,
+     shared-goal/deadlock detection, and bumpless segment switching.
+5. On completion or Ctrl+C, flushes any partial episode and sends `test_start=False`
+   so `hri_logger_node` cleanly closes all CSVs.
+
+How to use it
+-------------
+Start `hri_logger_node` in Terminal 1, then run experiments in Terminal 2:
+
+    cd /home/galileo/projects/cbf_ws/cbf_python
+    source /opt/ros/jazzy/setup.bash
+    source /home/galileo/projects/python_venv/galileo_env/bin/activate
+
+    # Offline blind-human replay (Experiment 1)
+    python -m cbf_python.examples.run_hri_validation --exp exp1_blind_replay --controller optimal
+    python -m cbf_python.examples.run_hri_validation --exp exp1_blind_replay --controller nominal
+
+    # Offline dry-run of any live experiment (--sim)
+    python -m cbf_python.examples.run_hri_validation --exp exp3_stratified_live --sim --duration 30
+
+    # Live Sharework cell execution (Experiments 2A-2D & 3)
+    python -m cbf_python.examples.run_hri_validation --exp exp2a_disjoint
+    python -m cbf_python.examples.run_hri_validation --exp exp3_stratified_live --duration 240 --seed 2026
 """
 
 from __future__ import annotations
@@ -49,11 +99,13 @@ stop_event = threading.Event()
 
 
 def _sigint_handler(bridge: Any, signum: int, frame: Any) -> None:
+    """Signal the 500 Hz loop to stop cleanly on Ctrl+C."""
     print("\nInterrupt received! Flushing logs and shutting down safely...")
     stop_event.set()
 
 
 def _is_world_frame_csv(csv_path: Path) -> bool:
+    """Return True if the CSV was recorded in Sharework world frame (by record_blind_human.py)."""
     try:
         cols = pd.read_csv(csv_path, nrows=0).columns
         return "is_world_frame" in cols
@@ -69,7 +121,7 @@ def _compute_true_clearance(
     obs_pos: np.ndarray,
     c_margin: float,
 ) -> tuple[float, float]:
-    """Compute true (d_min, h_min) between monitored robot frames and obstacles."""
+    """Compute true (d_min, h_min) externally when running unfiltered --controller nominal."""
     if obs_pos is None or obs_pos.size == 0:
         return 999.0, 999.0
     valid = np.all(np.isfinite(obs_pos), axis=1)
@@ -117,6 +169,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    # Load experiment program, bridge extrinsics, and baseline controller defaults
     prog_cfg = load_yaml(args.config)
     bridge_config = load_yaml("bridges.yaml")
     base_defaults = load_yaml("controller_defaults.yaml")
@@ -127,6 +180,7 @@ def main() -> None:
     ctrl_over = dict(prog_cfg.get("controller", {}))
     log_cfg = dict(prog_cfg.get("logging", {}))
 
+    # Hard safety interlock: never run CBF-OFF on physical hardware
     use_bridge = bool(exp_cfg.get("use_bridge", False)) and (not args.sim)
     if args.controller == "nominal" and use_bridge:
         print("[SAFETY BLOCK] Refusing to run '--controller nominal' (CBF OFF) on real hardware! Use --sim or exp1_blind_replay.")
@@ -134,12 +188,12 @@ def main() -> None:
 
     duration = float(args.duration if args.duration is not None else exp_cfg.get("duration", 60.0))
 
-    # 1. Load Sharework Robot Model
+    # 1. Load Sharework Robot Model (UR10e + cell geometry)
     mw = loadSharework(UR10E_JOINTS)
     model = mw.model
     data = model.createData()
 
-    # 2. Configure BCFOptimalController
+    # 2. Configure BCFOptimalController (base defaults -> YAML overrides -> best Optuna CSV)
     cfg = ControllerConfig()
     populate_controller_config(cfg, base_defaults)
     populate_controller_config(cfg, ctrl_over)
@@ -150,6 +204,7 @@ def main() -> None:
         if (csv_meta and csv_meta.get("delta_deg") is not None)
         else ctrl_over.get("delta_deg", base_defaults.get("delta_deg", 4.5))
     )
+    # Per-joint soft tube half-widths: tighter on shoulder joints, wider on wrist joints
     cfg.delta_q_max[0:2] = np.deg2rad(np.array([1.0, 1.0]) * delta_deg)
     cfg.delta_q_max[2:4] = np.deg2rad(np.array([1.0, 1.0]) * delta_deg) * 2.0
     cfg.delta_q_max[4:6] = np.deg2rad(np.array([1.0, 1.0]) * delta_deg) * 4.0
@@ -169,7 +224,7 @@ def main() -> None:
         seed_override=args.seed,
     )
 
-    # 3. Setup Bridge (Real Hardware vs Offline FakeCommandBridge)
+    # 3. Setup Bridge (Real ROS 2 Hardware vs Offline FakeCommandBridge)
     target_name = bridge_config.get("joint_bridge", {}).get("target_name", "ur10e_wrist_3_joint")
     tool_frame_id = model.getFrameId(target_name)
     bridge: Any = None
@@ -191,6 +246,7 @@ def main() -> None:
         csv_rel = args.csv or exp_cfg.get("csv_path", fake_cfg.get("csv_path", "skeleton_vectors/skeleton_vectors_23.csv"))
         csv_file = resolve_path(csv_rel)
 
+        # World-frame CSVs (from record_blind_human.py) use Identity; legacy camera CSVs apply T_wc
         if args.world_frame or _is_world_frame_csv(csv_file):
             T_wc = pin.SE3.Identity()
             print(f"Using world-frame skeleton CSV directly: {csv_file}")
@@ -233,7 +289,7 @@ def main() -> None:
         "status_encoding": {k: int(v) for k, v in STATUS_ENCODING.items()},
     }
 
-    # 5. Optional Meshcat Visualizer
+    # 5. Optional Meshcat 3D Viewer
     viz_daemon: Optional[VisualizationDaemon] = None
     if not args.no_viz:
         viz = MeshcatVisualizer(mw.model, mw.collision_model, mw.visual_model)
@@ -241,7 +297,7 @@ def main() -> None:
         viz.loadViewerModel()
         viz_daemon = VisualizationDaemon(viz=viz, refresh_hz=60.0)
 
-    # 6. Move Robot Safely to HOME
+    # 6. Move Robot Safely to HOME and Initialize First Segment
     bring_robot_home(cfg, q_start, HOME, bridge, ctrl)
     ctrl.reset_state(HOME)
     q = HOME.copy()
@@ -260,6 +316,8 @@ def main() -> None:
 
     t = 0.0
     guardrail_warned = False
+    # In offline simulation, also publish simulated /joint_states; in live mode,
+    # hri_logger_node records strictly the real robot's /joint_states topic.
     pub = HriTopicPublisher(
         joint_names=UR10E_JOINTS,
         n_human_keypoints=n_human_keypoints,
@@ -268,6 +326,7 @@ def main() -> None:
     )
     pub.start(run_metadata)
 
+    # 7. Main 500 Hz Control Loop
     try:
         while t < duration and not stop_event.is_set():
             loop_start = time.perf_counter()
@@ -276,7 +335,8 @@ def main() -> None:
             nom_q, nom_dq, nom_ddq = planner.getMotionLaw(ctrl.trajectory_time)
 
             if args.controller == "nominal":
-                # Pure nominal baseline: disable both CBF constraints and proximity scaling
+                # Pure nominal baseline: disable both CBF constraints and proximity scaling,
+                # then compute true obstacle clearance externally for fair comparison.
                 ctrl.set_ref_scaling(1.0)
                 empty = np.zeros((0, 3), dtype=float)
                 out = ctrl.step(
@@ -307,7 +367,7 @@ def main() -> None:
             ee_pos = out["end_effector_pos"]
             solve_ms = (time.perf_counter() - loop_start) * 1000.0
 
-            # Guardrail monitoring for static workbench/column envelope
+            # Warn once if tool0 approaches the static table/rail/column envelope
             if (ee_pos[2] < min_z_guard or abs(ee_pos[1]) > max_y_guard) and not guardrail_warned:
                 guardrail_warned = True
                 print(
@@ -315,6 +375,7 @@ def main() -> None:
                     f"z={ee_pos[2]:.3f}m (min {min_z_guard:.2f}m), y={ee_pos[1]:+.3f}m (max |y| {max_y_guard:.2f}m)"
                 )
 
+            # Broadcast telemetry to standalone hri_logger_node (no local disk I/O)
             pub.publish_step(
                 t=t,
                 cmd_q=q,
@@ -383,6 +444,7 @@ def main() -> None:
             if rest > 0:
                 time.sleep(rest)
     finally:
+        # Flush any in-progress episode before signaling test_start=False
         partial_row = task_mgr.flush_partial_episode()
         pub.publish_episode(partial_row)
         pub.close()
