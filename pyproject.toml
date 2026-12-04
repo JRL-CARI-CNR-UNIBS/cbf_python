@@ -39,6 +39,9 @@ packages = [
     "cbf_python.trajectory",
     "cbf_python.utils",
     "cbf_python.examples",
+    "cbf_python.experiments",
+    "cbf_python.optimization",
+    "cbf_python.scripts",
 ]
 
 [tool.pytest.ini_options]

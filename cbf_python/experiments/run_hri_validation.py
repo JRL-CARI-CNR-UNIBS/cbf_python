@@ -49,15 +49,15 @@ Start `hri_logger_node` in Terminal 1, then run experiments in Terminal 2:
     source <path/to/venv>/bin/activate
 
     # Offline blind-human replay (Experiment 1)
-    python -m cbf_python.examples.run_hri_validation --exp exp1_blind_replay --controller optimal
-    python -m cbf_python.examples.run_hri_validation --exp exp1_blind_replay --controller nominal
+    python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller optimal
+    python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller nominal
 
     # Offline dry-run of any live experiment (--sim)
-    python -m cbf_python.examples.run_hri_validation --exp exp3_stratified_live --sim --duration 30
+    python -m cbf_python.experiments.run_hri_validation --exp exp3_stratified_live --sim --duration 30
 
     # Live Sharework cell execution (Experiments 2A-2D & 3)
-    python -m cbf_python.examples.run_hri_validation --exp exp2a_disjoint
-    python -m cbf_python.examples.run_hri_validation --exp exp3_stratified_live --duration 240 --seed 2026
+    python -m cbf_python.experiments.run_hri_validation --exp exp2a_disjoint
+    python -m cbf_python.experiments.run_hri_validation --exp exp3_stratified_live --duration 240 --seed 2026
 """
 
 from __future__ import annotations

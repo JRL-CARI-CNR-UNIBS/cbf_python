@@ -35,10 +35,10 @@ Activate your ROS 2 environment and Python virtualenv, then run from the repo ro
     source <path/to/venv>/bin/activate
 
     # 1. Offline kinematics & collision check (exit code 0 = PASS)
-    python -m cbf_python.examples.verify_hri_preflight
+    python -m cbf_python.experiments.verify_hri_preflight
 
     # 2. Also verify live ROS 2 /joint_states and human tracking topics
-    python -m cbf_python.examples.verify_hri_preflight --check-ros
+    python -m cbf_python.experiments.verify_hri_preflight --check-ros
 """
 
 from __future__ import annotations

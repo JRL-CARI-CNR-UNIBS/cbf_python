@@ -23,7 +23,10 @@ cbf_python/
 │   ├── bridges/             # Abstract & concrete robot command bridges (Hardware / Simulation)
 │   ├── controllers/         # Real-time CBF task controllers & Numba computational kernels
 │   │   └── kernels/         # Numba accelerated distance, Jacobian, and QP builders
-│   ├── examples/            # Ready-to-run experiments, benchmarks, and optimization routines
+│   ├── examples/            # Controller initialization and execution examples
+│   ├── experiments/         # Experimental validation and benchmark scripts
+│   ├── optimization/        # Optuna parameter optimization runners
+│   ├── scripts/             # Dataset builders, plotting, diagnostics, and bridge tests
 │   ├── params_csv/          # Pre-computed parameter sets and Optuna trial logs
 │   ├── skeleton_vectors/    # Human motion capture / skeleton pose sequences
 │   ├── trajectory/          # Multi-joint & SE3 trapezoidal interpolation planners
@@ -91,26 +94,26 @@ python3 -m cbf_python.examples.run_dynamic_polynomial
 python3 -m cbf_python.examples.run_gaussian_control
 
 # 4. Obstructive Dynamic Obstacle Test
-python3 -m cbf_python.examples.run_obstructive_test
+python3 -m cbf_python.experiments.run_obstructive_test
 
 # 5. Cartesian PID + CBF Controller
 python3 -m cbf_python.examples.run_cbf_pid
 
 # 6. Sequential Multi-scenario Benchmark
-python3 -m cbf_python.examples.run_dynamic_pol_subsequent
+python3 -m cbf_python.experiments.run_dynamic_pol_subsequent
 
 # 7. Parameter Optimization (Optuna)
-python3 -m cbf_python.examples.run_optimization
-python3 -m cbf_python.examples.run_optimization_poly
-python3 -m cbf_python.examples.run_optimization_gpr
-python3 -m cbf_python.examples.run_optimization_obstructive
+python3 -m cbf_python.optimization.run_optimization
+python3 -m cbf_python.optimization.run_optimization_poly
+python3 -m cbf_python.optimization.run_optimization_gpr
+ros2 run cbf_python run_optimization_obstructive
 
 # 8. Interactive Plotting & Diagnostics
-python3 -m cbf_python.examples.plot_metrics
-python3 -m cbf_python.examples.debug_cost
+python3 -m cbf_python.scripts.plot_metrics
+python3 -m cbf_python.scripts.debug_cost
 
 # 9. Hardware Bridge Sine Wave Verification
-python3 -m cbf_python.examples.bridge_sine_test
+python3 -m cbf_python.scripts.bridge_sine_test
 ```
 
 ### ROS 2 Launch Files:
@@ -300,18 +303,28 @@ pytest test/ -v
 
 ---
 
-### E. Executable Scripts (`cbf_python/examples/`)
+### E. Executable Scripts (`examples/`, `experiments/`, `optimization/`, `scripts/`)
 
+**Controller Examples (`cbf_python/examples/`):**
 - `run_cbf_optimal.py`: Main executable for the baseline optimal CBF QP controller.
 - `run_dynamic_polynomial.py`: Main executable for continuous polynomial weight adaptation.
 - `run_gaussian_control.py`: Main executable for stochastic / Gaussian Process CBF control.
-- `run_obstructive_test.py`: Main executable for dynamic obstacle injection and evasion testing.
 - `run_cbf_pid.py`: Main executable for Cartesian PID + CBF control.
+
+**Experiments (`cbf_python/experiments/`):**
+- `run_obstructive_test.py`: Main executable for dynamic obstacle injection and evasion testing.
 - `run_dynamic_pol_subsequent.py`: Benchmarks multiple controller types in sequence.
+- `verify_hri_preflight.py`, `record_blind_human.py`, `run_hri_validation.py`, `hri_logger_node.py`: Sharework HRI validation program (see `README_HRI_VALIDATION.md`).
+
+**Optimization (`cbf_python/optimization/`):**
 - `run_optimization.py`: Optuna multi-objective optimization for baseline controller parameters.
 - `run_optimization_poly.py`: Optuna optimization for polynomial parameters ($l_0, l_f, n, m, w$).
 - `run_optimization_gpr.py`: Optuna study for stochastic / Gaussian controller tuning.
-- `run_optimization_obstructive.py`: Optuna study for obstructive obstacle scenarios.
+
+**Utility & Diagnostic Scripts (`cbf_python/scripts/`):**
+- `build_gpr_dataset.py`: Builds GPR training dataset from Optuna grid optimization studies.
+- `export_best_trials.py`: Extracts, normalizes, and ranks top Optuna trials from SQLite/RDB.
+- `export_trials_to_sqlite.py`: Exports Optuna trials into SQLite.
 - `plot_metrics.py`: Visualizes comparative controller metrics from CSV datasets.
 - `rebuild_dataset.py`: Re-evaluates and exports best trials from Optuna PostgreSQL/SQLite database.
 - `debug_cost.py`: Interactive script for fine-tuning multi-objective cost weight formulations.

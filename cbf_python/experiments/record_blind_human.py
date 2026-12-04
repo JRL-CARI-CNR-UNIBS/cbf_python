@@ -32,7 +32,7 @@ Ensure the UR10e is parked/powered off and only ZED/RealSense nodes are running:
     source /opt/ros/<ros_distro>/setup.bash
     source <path/to/venv>/bin/activate
 
-    python -m cbf_python.examples.record_blind_human --duration 180 --seed 2026
+    python -m cbf_python.experiments.record_blind_human --duration 180 --seed 2026
 """
 
 from __future__ import annotations

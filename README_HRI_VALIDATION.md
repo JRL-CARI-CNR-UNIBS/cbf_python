@@ -24,10 +24,10 @@ It is organized into three experiments:
 | [config/hri_validation_program.yaml](config/hri_validation_program.yaml) | Station coordinates (`P1`–`P6`), controller overrides, tolerances, and experiment definitions. |
 | [cbf_python/utils/waypoint_task_manager.py](cbf_python/utils/waypoint_task_manager.py) | Stratified/scripted schedule generator, bumpless segment planner, ZED arrival detector, and CSV summary writer. |
 | [cbf_python/utils/hri_data_logger.py](cbf_python/utils/hri_data_logger.py) | `HriTopicPublisher` broadcasting `test_start`, `joint_target`, `joint_command`, `cbf_output`, `human_pos_keypoints`, `controller_status`, and episode/metadata JSON topics. |
-| [cbf_python/examples/hri_logger_node.py](cbf_python/examples/hri_logger_node.py) | Standalone ROS 2 logger node subscribing to `/joint_states` and controller telemetry topics to write all CSV files. |
-| [cbf_python/examples/verify_hri_preflight.py](cbf_python/examples/verify_hri_preflight.py) | Pre-flight joint-limit, Pinocchio 3D collision check (42 trajectories), and optional read-only ROS 2 topic check. |
-| [cbf_python/examples/record_blind_human.py](cbf_python/examples/record_blind_human.py) | Records a non-yielding 6-station human skeleton CSV while the UR10e is parked/off. |
-| [cbf_python/examples/run_hri_validation.py](cbf_python/examples/run_hri_validation.py) | Main runner for Experiments 1, 2A–2D, and 3 (both `--sim` offline and live hardware). |
+| [cbf_python/experiments/hri_logger_node.py](cbf_python/experiments/hri_logger_node.py) | Standalone ROS 2 logger node subscribing to `/joint_states` and controller telemetry topics to write all CSV files. |
+| [cbf_python/experiments/verify_hri_preflight.py](cbf_python/experiments/verify_hri_preflight.py) | Pre-flight joint-limit, Pinocchio 3D collision check (42 trajectories), and optional read-only ROS 2 topic check. |
+| [cbf_python/experiments/record_blind_human.py](cbf_python/experiments/record_blind_human.py) | Records a non-yielding 6-station human skeleton CSV while the UR10e is parked/off. |
+| [cbf_python/experiments/run_hri_validation.py](cbf_python/experiments/run_hri_validation.py) | Main runner for Experiments 1, 2A–2D, and 3 (both `--sim` offline and live hardware). |
 
 ---
 
@@ -66,7 +66,7 @@ Place 6 clearly numbered visual markers (tape or LEDs) along the Sharework workb
 Verify all joint limits and all 42 `SegmentedJointTrap` transitions (`30` station pairs + `12` `HOME` transitions) clear `rail_0` (`z = 1.015 m`) and portal columns:
 
 ```bash
-python -m cbf_python.examples.verify_hri_preflight
+python -m cbf_python.experiments.verify_hri_preflight
 ```
 
 Expected output: `PRE-FLIGHT RESULT: PASS` with exit code `0`.
@@ -75,7 +75,7 @@ Expected output: `PRE-FLIGHT RESULT: PASS` with exit code `0`.
 With the UR10e driver, `forward_position_controller`, ZED 2, and RealSense nodes running (the script does **not** send any robot motion commands):
 
 ```bash
-python -m cbf_python.examples.verify_hri_preflight --check-ros
+python -m cbf_python.experiments.verify_hri_preflight --check-ros
 ```
 
 Verify both `/joint_states` and live human keypoints report `[PASS]`.
@@ -84,8 +84,8 @@ Verify both `/joint_states` and live human keypoints report `[PASS]`.
 Before moving the physical robot, verify any live experiment safely in Meshcat using `FakeCommandBridge`:
 
 ```bash
-python -m cbf_python.examples.run_hri_validation --exp exp2b_crossing --sim --duration 20
-python -m cbf_python.examples.run_hri_validation --exp exp3_stratified_live --sim --duration 30
+python -m cbf_python.experiments.run_hri_validation --exp exp2b_crossing --sim --duration 20
+python -m cbf_python.experiments.run_hri_validation --exp exp3_stratified_live --sim --duration 30
 ```
 
 ---
@@ -100,7 +100,7 @@ Data logging is handled by the standalone `hri_logger_node` so the 500 Hz contro
 cd <path/to/cbf_python>
 source /opt/ros/<ros_distro>/setup.bash
 source <path/to/venv>/bin/activate
-python -m cbf_python.examples.hri_logger_node --output-dir results/hri_validation_program
+python -m cbf_python.experiments.hri_logger_node --output-dir results/hri_validation_program
 ```
 
 Leave Terminal 1 running across all experiments. Each time Terminal 2 starts a test (`test_start=True`), `hri_logger_node` automatically creates a new timestamped folder and opens all CSV files; when the test finishes (`test_start=False`), it flushes and closes them.
@@ -114,13 +114,13 @@ Leave Terminal 1 running across all experiments. Each time Terminal 2 starts a t
 1. **Park / power off the UR10e.** Start only the ZED 2 / RealSense tracking nodes.
 2. **Record non-yielding human motion (3 min):** The operator stands in front of the workbench and reaches smoothly to each cued station `P1`–`P6` printed in the terminal:
    ```bash
-   python -m cbf_python.examples.record_blind_human --duration 180 --seed 2026
+   python -m cbf_python.experiments.record_blind_human --duration 180 --seed 2026
    ```
    Note the printed output path (e.g. `cbf_python/skeleton_vectors/blind_human_<timestamp>.csv`).
 3. **Replay against both controllers (world-frame auto-detected):**
    ```bash
-   python -m cbf_python.examples.run_hri_validation --exp exp1_blind_replay --controller optimal --csv cbf_python/skeleton_vectors/blind_human_<timestamp>.csv --no-viz
-   python -m cbf_python.examples.run_hri_validation --exp exp1_blind_replay --controller nominal --csv cbf_python/skeleton_vectors/blind_human_<timestamp>.csv --no-viz
+   python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller optimal --csv cbf_python/skeleton_vectors/blind_human_<timestamp>.csv --no-viz
+   python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller nominal --csv cbf_python/skeleton_vectors/blind_human_<timestamp>.csv --no-viz
    ```
    *(If you omit `--csv`, it replays the default `skeleton_vectors/skeleton_vectors_23.csv` using the camera extrinsics in `config/bridges.yaml`.)*
 
@@ -137,25 +137,25 @@ Run each scenario (5 repeats ≈ 75–100 s):
 
 1. **Exp 2A — Disjoint Nominal Baseline (`75 s`):**
    ```bash
-   python -m cbf_python.examples.run_hri_validation --exp exp2a_disjoint
+   python -m cbf_python.experiments.run_hri_validation --exp exp2a_disjoint
    ```
    *Operator task:* Stand at the `+y` end of the table and reach smoothly between `P5` and `P6` (robot cycles `P1 ↔ P2` at `-y`).
 
 2. **Exp 2B — Lateral Sweep × Reach-In Crossing (`75 s`):**
    ```bash
-   python -m cbf_python.examples.run_hri_validation --exp exp2b_crossing
+   python -m cbf_python.experiments.run_hri_validation --exp exp2b_crossing
    ```
    *Operator task:* Stand near center and reach straight inward (`-x`) toward `P3` or `P4` as cued while the robot sweeps `P1 ↔ P6`.
 
 3. **Exp 2C — Shared-Target Intrusion (`100 s`):**
    ```bash
-   python -m cbf_python.examples.run_hri_validation --exp exp2c_intrusion
+   python -m cbf_python.experiments.run_hri_validation --exp exp2c_intrusion
    ```
    *Operator task:* Reach to `P3` when cued, hold your hand steady at `P3` for `2.5 s` while the robot attempts to reach `P3`, then withdraw when cued to `P6`.
 
 4. **Exp 2D — Sudden Mid-Reach Redirection (`75 s`):**
    ```bash
-   python -m cbf_python.examples.run_hri_validation --exp exp2d_redirection
+   python -m cbf_python.experiments.run_hri_validation --exp exp2d_redirection
    ```
    *Operator task:* Start reaching toward `P6`; the moment the terminal prints `[REDIRECTION TRIGGER]` (as the robot crosses `y = -0.25 m`), immediately redirect your hand to `P3`.
 
@@ -166,7 +166,7 @@ Run each scenario (5 repeats ≈ 75–100 s):
 Position the operator monitor so the operator sees **only** the `>>> OPERATOR CUE: REACH TO [Px] <<<` terminal (or a separate SSH/terminal window tailing cues) and **cannot** see the robot's target station.
 
 ```bash
-python -m cbf_python.examples.run_hri_validation --exp exp3_stratified_live --duration 240 --seed 2026
+python -m cbf_python.experiments.run_hri_validation --exp exp3_stratified_live --duration 240 --seed 2026
 ```
 
 - Every time the operator's hand dwells within `0.15 m` of the cued station for `0.30 s`, a new station cue is printed immediately.

@@ -35,7 +35,7 @@ experiments with `run_hri_validation.py` in **Terminal 2**:
     source /opt/ros/<ros_distro>/setup.bash
     source <path/to/venv>/bin/activate
 
-    python -m cbf_python.examples.hri_logger_node --output-dir results/hri_validation_program
+    python -m cbf_python.experiments.hri_logger_node --output-dir results/hri_validation_program
 """
 
 from __future__ import annotations
