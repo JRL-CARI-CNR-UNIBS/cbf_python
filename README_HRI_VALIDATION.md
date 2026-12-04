@@ -23,6 +23,8 @@ It is organized into three experiments:
 | --- | --- |
 | [config/hri_validation_program.yaml](config/hri_validation_program.yaml) | Station coordinates (`P1`–`P6`), controller overrides, tolerances, and experiment definitions. |
 | [cbf_python/utils/waypoint_task_manager.py](cbf_python/utils/waypoint_task_manager.py) | Stratified/scripted schedule generator, bumpless segment planner, ZED arrival detector, and CSV summary writer. |
+| [cbf_python/utils/hri_data_logger.py](cbf_python/utils/hri_data_logger.py) | `HriTopicPublisher` broadcasting `test_start`, `joint_target`, `joint_command`, `cbf_output`, `human_pos_keypoints`, `controller_status`, and episode/metadata JSON topics. |
+| [cbf_python/examples/hri_logger_node.py](cbf_python/examples/hri_logger_node.py) | Standalone ROS 2 logger node subscribing to `/joint_states` and controller telemetry topics to write all CSV files. |
 | [cbf_python/examples/verify_hri_preflight.py](cbf_python/examples/verify_hri_preflight.py) | Pre-flight joint-limit, Pinocchio 3D collision check (42 trajectories), and optional read-only ROS 2 topic check. |
 | [cbf_python/examples/record_blind_human.py](cbf_python/examples/record_blind_human.py) | Records a non-yielding 6-station human skeleton CSV while the UR10e is parked/off. |
 | [cbf_python/examples/run_hri_validation.py](cbf_python/examples/run_hri_validation.py) | Main runner for Experiments 1, 2A–2D, and 3 (both `--sim` offline and live hardware). |
@@ -88,9 +90,26 @@ python -m cbf_python.examples.run_hri_validation --exp exp3_stratified_live --si
 
 ---
 
-## 6. Executing the Experiments
+## 6. Executing the Experiments (2-Terminal Workflow)
 
-### Experiment 1 — Blind-Human Replay (Offline)
+Data logging is handled by the standalone `hri_logger_node` so the 500 Hz controller loop performs zero disk I/O and `joint_states` are recorded directly from the `/joint_states` ROS 2 callback.
+
+### Terminal 1 — Start the Standalone Logger Node (Keep Running)
+
+```bash
+cd /home/galileo/projects/cbf_ws/cbf_python
+source /opt/ros/jazzy/setup.bash
+source /home/galileo/projects/python_venv/galileo_env/bin/activate
+python -m cbf_python.examples.hri_logger_node --output-dir results/hri_validation_program
+```
+
+Leave Terminal 1 running across all experiments. Each time Terminal 2 starts a test (`test_start=True`), `hri_logger_node` automatically creates a new timestamped folder and opens all CSV files; when the test finishes (`test_start=False`), it flushes and closes them.
+
+---
+
+### Terminal 2 — Run Experiments
+
+#### Experiment 1 — Blind-Human Replay (Offline)
 
 1. **Park / power off the UR10e.** Start only the ZED 2 / RealSense tracking nodes.
 2. **Record non-yielding human motion (3 min):** The operator stands in front of the workbench and reaches smoothly to each cued station `P1`–`P6` printed in the terminal:
@@ -157,14 +176,21 @@ python -m cbf_python.examples.run_hri_validation --exp exp3_stratified_live --du
 
 ## 7. Output Files & Interpretation
 
-Each run creates a timestamped directory under `results/hri_validation_program/<exp>_<controller>_<mode>_<timestamp>/`:
+For each test run, `hri_logger_node` creates a timestamped directory under `results/hri_validation_program/<exp>_<controller>_<mode>_<timestamp>/` containing **7 CSV files + `run_metadata.yaml`**:
 
-- `run_metadata.yaml`: Exact parameters, seed, controller mode, and duration.
-- `raw_500hz.csv`: Full 500 Hz trace (`t_s, episode_id, P_r_goal, P_h_goal, h_min_m, d_min_m, scaling, eps_norm_rad, ee_x, ee_y, ee_z, unfeasible, solve_ms`).
-- `episodes_summary.csv`: One row per completed robot transition:
+- `run_metadata.yaml`: Exact parameters, seed, controller mode, `n_human_keypoints`, and `status_encoding`.
+- `joint_states_<ts>.csv`: **Real** robot state recorded directly from the `/joint_states` ROS 2 callback with `msg.header.stamp` (`time, joint_i_pos, joint_i_vel, joint_i_acceleration` for `i = 0..5`; 19 columns). *(In `--sim` / `exp1` offline mode where no UR10e driver runs, `run_hri_validation` publishes simulated `joint_states`.)*
+- `reference_trajectory_<ts>.csv`: Nominal trajectory reference from `joint_target` (`time, target_joint_i_pos, target_joint_i_vel, target_joint_i_acceleration` for `i = 0..5`; 19 columns).
+- `commanded_joints_<ts>.csv`: CBF-filtered joint command sent to the controller from `joint_command` (`time, cmd_joint_i_pos, cmd_joint_i_vel, cmd_joint_i_acceleration` for `i = 0..5`; 19 columns).
+- `cbf_results_<ts>.csv`: CBF and end-effector telemetry from `cbf_output` (`time, h_min, d_min, trajectory_error, pos_ee_x..z, vel_ee_x..z, v_r_min, v_h_min, scaling`; 13 columns).
+- `human_positions_<ts>.csv`: 3D human skeleton keypoints from `human_pos_keypoints` (`time, human_keypoint_0_x..z, ..., human_keypoint_19_z`; 61 columns, `NaN`-padded when fewer keypoints are present).
+- `ctrl_status_<ts>.csv`: Numeric controller feasibility status from `controller_status` (`time, status`; `0.0 = FEASIBLE`, `1.0 = UNFEASIBLE`, `2.0 = RECOVERING`).
+- `episodes_summary_<ts>.csv`: One row per completed robot transition from `hri_episode_summary`:
   - `scenario_class`: `disjoint`, `crossing`, `opposing`, or `shared`
   - `time_ratio`: `T_actual_s / T_nom_s` (expected `≈ 1.00` on `disjoint` episodes)
   - `h_min_m`: Minimum barrier margin during the episode (must be `>= 0.0` for safety)
   - `max_eps_rad`: Peak soft-tube retreat norm
   - `unfeasible_steps`: Count of QP fallback steps (expected `0`)
   - `outcome`: `COMPLETED`, `SHARED_GOAL_YIELD`, `DEADLOCK`, or `TRUNCATED`
+
+*(Pass `--no-ros-logs` to `run_hri_validation.py` if you ever want to run without publishing logging topics.)*

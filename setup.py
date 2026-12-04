@@ -43,6 +43,7 @@ setup(
             'verify_hri_preflight = cbf_python.examples.verify_hri_preflight:main',
             'record_blind_human = cbf_python.examples.record_blind_human:main',
             'run_hri_validation = cbf_python.examples.run_hri_validation:main',
+            'hri_logger_node = cbf_python.examples.hri_logger_node:main',
         ],
     },
 )

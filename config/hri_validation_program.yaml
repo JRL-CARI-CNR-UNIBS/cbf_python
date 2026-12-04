@@ -34,7 +34,7 @@ stations:
     zone: "right"
 
 controller:
-  use_soft_tube: true
+  use_soft_tube: false
   lambda_tube: 1.0e5
   use_capsules: true
   robot_capsule_radius: 0.025
@@ -113,3 +113,5 @@ experiments:
 
 logging:
   output_root: "results/hri_validation_program"
+  n_human_keypoints: 20
+  publish_ros_topics: true

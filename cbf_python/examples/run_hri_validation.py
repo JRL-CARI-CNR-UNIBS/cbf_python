@@ -13,11 +13,9 @@ Supports:
 from __future__ import annotations
 
 import argparse
-import csv
 from datetime import datetime
 import functools
 import math
-import os
 from pathlib import Path
 import signal
 import sys
@@ -31,7 +29,6 @@ import pinocchio as pin
 from pinocchio.visualize import MeshcatVisualizer
 import rclpy
 from sharework import loadSharework
-import yaml
 
 from cbf_python.bridges.fake_bridge import FakeCommandBridge
 from cbf_python.bridges.joint_bridge import JointStateCommandBridge
@@ -42,6 +39,7 @@ from cbf_python.utils.config_loader import (
     populate_controller_from_params_config,
     resolve_path,
 )
+from cbf_python.utils.hri_data_logger import STATUS_ENCODING, HriTopicPublisher
 from cbf_python.utils.simulation_helpers import HOME, UR10E_JOINTS, bring_robot_home, compute_ee_pose
 from cbf_python.utils.visualizer import VisualizationDaemon
 from cbf_python.utils.waypoint_task_manager import WaypointTaskManager, load_stations
@@ -112,6 +110,11 @@ def main() -> None:
     parser.add_argument("--no-viz", action="store_true", help="Disable Meshcat 3D viewer.")
     parser.add_argument("--duration", type=float, default=None, help="Override experiment duration (seconds).")
     parser.add_argument("--seed", type=int, default=None, help="Override random seed.")
+    parser.add_argument(
+        "--no-ros-logs",
+        action="store_true",
+        help="Disable publishing telemetry topics for hri_logger_node.",
+    )
     args = parser.parse_args()
 
     prog_cfg = load_yaml(args.config)
@@ -212,32 +215,23 @@ def main() -> None:
         q_start = HOME.copy()
         signal.signal(signal.SIGINT, functools.partial(_sigint_handler, bridge))
 
-    # 4. Prepare Output Directory & Loggers
+    # 4. Prepare Metadata & ROS Topic Publisher for Standalone hri_logger_node
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    mode_tag = "live" if use_bridge else "sim"
-    out_root = resolve_path(log_cfg.get("output_root", "results/hri_validation_program"))
-    run_dir = out_root / f"{args.exp}_{args.controller}_{mode_tag}_{stamp}"
-    run_dir.mkdir(parents=True, exist_ok=True)
-
-    raw_csv_path = run_dir / "raw_500hz.csv"
-    ep_csv_path = run_dir / "episodes_summary.csv"
-    meta_yaml_path = run_dir / "run_metadata.yaml"
-
-    with open(meta_yaml_path, "w", encoding="utf-8") as mf:
-        yaml.safe_dump(
-            {
-                "experiment": args.exp,
-                "controller": args.controller,
-                "use_cbf": use_cbf,
-                "use_bridge": use_bridge,
-                "duration_s": duration,
-                "seed": args.seed if args.seed is not None else exp_cfg.get("seed", 2026),
-                "timestamp": stamp,
-                "config_file": args.config,
-            },
-            mf,
-            sort_keys=False,
-        )
+    n_human_keypoints = int(log_cfg.get("n_human_keypoints", 20))
+    publish_ros_topics = (not args.no_ros_logs) and bool(log_cfg.get("publish_ros_topics", True))
+    run_metadata = {
+        "experiment": args.exp,
+        "controller": args.controller,
+        "use_cbf": use_cbf,
+        "use_bridge": use_bridge,
+        "duration_s": duration,
+        "seed": args.seed if args.seed is not None else exp_cfg.get("seed", 2026),
+        "timestamp": stamp,
+        "config_file": args.config,
+        "n_human_keypoints": n_human_keypoints,
+        "publish_ros_topics": publish_ros_topics,
+        "status_encoding": {k: int(v) for k, v in STATUS_ENCODING.items()},
+    }
 
     # 5. Optional Meshcat Visualizer
     viz_daemon: Optional[VisualizationDaemon] = None
@@ -261,30 +255,18 @@ def main() -> None:
     c_eff_margin = float((cfg.C_0 if cfg.C_0 is not None else cfg.C) + cfg.delta_H)
 
     print(f"\n=== Running {args.exp} | controller={args.controller} | bridge={use_bridge} | duration={duration:.1f}s ===")
-    print(f"Logs -> {run_dir}")
+    print(f"ROS telemetry publishing -> {'ON (hri_logger_node)' if publish_ros_topics else 'OFF (--no-ros-logs)'}")
     print(init_cue)
 
     t = 0.0
     guardrail_warned = False
-    raw_file = open(raw_csv_path, "w", newline="", encoding="utf-8")
-    raw_writer = csv.writer(raw_file)
-    raw_writer.writerow(
-        [
-            "t_s",
-            "episode_id",
-            "P_r_goal",
-            "P_h_goal",
-            "h_min_m",
-            "d_min_m",
-            "scaling",
-            "eps_norm_rad",
-            "ee_x",
-            "ee_y",
-            "ee_z",
-            "unfeasible",
-            "solve_ms",
-        ]
+    pub = HriTopicPublisher(
+        joint_names=UR10E_JOINTS,
+        n_human_keypoints=n_human_keypoints,
+        publish_sim_joint_states=(not use_bridge),
+        enabled=publish_ros_topics,
     )
+    pub.start(run_metadata)
 
     try:
         while t < duration and not stop_event.is_set():
@@ -333,22 +315,24 @@ def main() -> None:
                     f"z={ee_pos[2]:.3f}m (min {min_z_guard:.2f}m), y={ee_pos[1]:+.3f}m (max |y| {max_y_guard:.2f}m)"
                 )
 
-            raw_writer.writerow(
-                [
-                    round(t, 4),
-                    task_mgr.episode_id + 1,
-                    task_mgr.r_goal,
-                    task_mgr.h_goal,
-                    round(h_true, 5),
-                    round(d_true, 5),
-                    round(out["Dtrajectory_time"], 4),
-                    round(float(np.linalg.norm(out["slack"])), 6),
-                    round(float(ee_pos[0]), 4),
-                    round(float(ee_pos[1]), 4),
-                    round(float(ee_pos[2]), 4),
-                    out.get("unfeasible", "FEASIBLE"),
-                    round(solve_ms, 3),
-                ]
+            pub.publish_step(
+                t=t,
+                cmd_q=q,
+                cmd_dq=out["dq"],
+                cmd_ddq=out["ddq"],
+                nom_q=nom_q,
+                nom_dq=nom_dq,
+                nom_ddq=nom_ddq,
+                h_min=h_true,
+                d_min=d_true,
+                trajectory_error=float(out["trajectory_error"]),
+                ee_pos=ee_pos,
+                ee_vel=out["end_effector_vel"],
+                vr_min=float(out.get("vr_min", 0.0)),
+                vh_min=float(out.get("vh_min", 0.0)),
+                scaling=float(out["Dtrajectory_time"]),
+                obs_pos=obs_pos,
+                status_str=str(out.get("unfeasible", "FEASIBLE")),
             )
 
             switched, human_cue, ep_row = task_mgr.step_update(
@@ -368,6 +352,7 @@ def main() -> None:
                 print(human_cue)
 
             if switched:
+                pub.publish_episode(ep_row)
                 planner = task_mgr.planner
                 # Bumpless transition at rest: reset segment clock (nom_dq(0)==0 so Dtrajectory_time=1.0 is smooth)
                 ctrl.trajectory_time = 0.0
@@ -398,18 +383,16 @@ def main() -> None:
             if rest > 0:
                 time.sleep(rest)
     finally:
-        raw_file.close()
-        task_mgr.flush_partial_episode()
-        task_mgr.save_episodes_csv(ep_csv_path)
+        partial_row = task_mgr.flush_partial_episode()
+        pub.publish_episode(partial_row)
+        pub.close()
         if bridge is not None:
             bridge.shutdown()
         if ros_inited_here and rclpy.ok():
             rclpy.shutdown()
 
     print(f"\n=== Finished {args.exp} ===")
-    print(f"Episodes recorded: {len(task_mgr.episodes)}")
-    print(f"Summary CSV      : {ep_csv_path}")
-    print(f"Raw 500 Hz CSV   : {raw_csv_path}")
+    print(f"Episodes completed: {len(task_mgr.episodes)}")
 
 
 if __name__ == "__main__":
