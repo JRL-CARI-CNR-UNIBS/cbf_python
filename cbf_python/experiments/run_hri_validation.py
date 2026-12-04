@@ -21,8 +21,9 @@ Supported experiments (`--exp`):
 How it works
 ------------
 1. Loads `config/hri_validation_program.yaml`, `controller_defaults.yaml`, and
-   `bridges.yaml`, then instantiates `BCFOptimalController` (with capsule CBFs,
-   soft trajectory tube, and Optuna-tuned weights from `best_10_trials_v2.csv`).
+   `bridges.yaml`, then instantiates `BCFOptimalController` (with capsule CBFs
+   and Optuna-tuned weights from `params_csv/best_trials_capsule_no_tube.csv`
+   by default, overridable via `--params-file`, `--rank`, or `--trial-number`).
 2. Blocks `--controller nominal` (CBF OFF) whenever `use_bridge=True` as a hard
    safety interlock against running unfiltered trajectories on hardware.
 3. Connects either `JointStateCommandBridge` (live ROS 2 UR10e + ZED/RealSense)
@@ -166,6 +167,23 @@ def main() -> None:
     parser.add_argument("--duration", type=float, default=None, help="Override experiment duration (seconds).")
     parser.add_argument("--seed", type=int, default=None, help="Override random seed.")
     parser.add_argument(
+        "--params-file",
+        default=None,
+        help="Override controller.params_filename CSV path (e.g. params_csv/best_trials_capsule_no_tube.csv).",
+    )
+    parser.add_argument(
+        "--rank",
+        type=int,
+        default=None,
+        help="Override controller.rank (1-indexed row in params CSV).",
+    )
+    parser.add_argument(
+        "--trial-number",
+        type=int,
+        default=None,
+        help="Override controller.trial_number (selects by Optuna trial number instead of rank).",
+    )
+    parser.add_argument(
         "--no-ros-logs",
         action="store_true",
         help="Disable publishing telemetry topics for hri_logger_node.",
@@ -182,6 +200,17 @@ def main() -> None:
     tm_cfg = dict(prog_cfg.get("task_manager", {}))
     ctrl_over = dict(prog_cfg.get("controller", {}))
     log_cfg = dict(prog_cfg.get("logging", {}))
+
+    # Apply optional CLI overrides for parameter CSV file, rank, or trial number
+    if args.params_file is not None:
+        ctrl_over["params_filename"] = args.params_file
+        ctrl_over["load_from_csv"] = True
+    if args.trial_number is not None:
+        ctrl_over["trial_number"] = args.trial_number
+        ctrl_over.pop("rank", None)
+    elif args.rank is not None:
+        ctrl_over["rank"] = args.rank
+        ctrl_over.pop("trial_number", None)
 
     # Hard safety interlock: never allow CBF-OFF (--controller nominal) on physical hardware
     use_bridge = bool(exp_cfg.get("use_bridge", False)) and (not args.sim)
@@ -290,6 +319,9 @@ def main() -> None:
         "seed": args.seed if args.seed is not None else exp_cfg.get("seed", 2026),
         "timestamp": stamp,
         "config_file": args.config,
+        "params_filename": csv_meta.get("source_file") if csv_meta else ctrl_over.get("params_filename"),
+        "rank": csv_meta.get("rank") if csv_meta else ctrl_over.get("rank"),
+        "trial_number": csv_meta.get("trial_number") if csv_meta else ctrl_over.get("trial_number"),
         "n_human_keypoints": n_human_keypoints,
         "publish_ros_topics": publish_ros_topics,
         "status_encoding": {k: int(v) for k, v in STATUS_ENCODING.items()},
@@ -302,6 +334,7 @@ def main() -> None:
         viz.initViewer(open=True)
         viz.loadViewerModel()
         viz_daemon = VisualizationDaemon(viz=viz, refresh_hz=60.0)
+        viz_daemon.publish_stations(stations)
 
     # --- 6. Move Robot Safely to HOME and Initialize First Segment ---
     bring_robot_home(cfg, q_start, HOME, bridge, ctrl)

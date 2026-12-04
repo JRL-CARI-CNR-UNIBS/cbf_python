@@ -1,8 +1,9 @@
 """Visualization tools for 3D simulation, metric diagnostics, and parameter tuning."""
 
+import io
 import threading
 import time
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 import matplotlib.pyplot as plt
 from matplotlib.widgets import Slider
@@ -13,6 +14,57 @@ import numpy as np
 from pinocchio.visualize import MeshcatVisualizer
 from plotly.subplots import make_subplots
 import plotly.graph_objects as go
+
+
+STATION_COLORS_HEX: Dict[str, str] = {
+    "P1": "#156082",  # Deep teal-blue (matches reference square)
+    "P2": "#2E7D32",  # Forest green
+    "P3": "#D97706",  # Amber / orange
+    "P4": "#7C3AED",  # Violet
+    "P5": "#DC2626",  # Crimson red
+    "P6": "#0D9488",  # Cyan-teal
+}
+
+
+def _make_station_tile_png(label: str, fill_hex: str, size_px: int = 256) -> Optional[bytes]:
+    """Render a square PNG marker with a white border, solid fill, and bold white label."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        return None
+
+    img = Image.new("RGBA", (size_px, size_px), "#FFFFFF")
+    draw = ImageDraw.Draw(img)
+    border_px = max(8, size_px // 18)
+    draw.rectangle(
+        [border_px, border_px, size_px - border_px - 1, size_px - border_px - 1],
+        fill=fill_hex,
+    )
+
+    font = None
+    font_size = int(size_px * 0.56)
+    for font_path in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ):
+        try:
+            font = ImageFont.truetype(font_path, font_size)
+            break
+        except Exception:
+            continue
+    if font is None:
+        font = ImageFont.load_default()
+
+    bbox = draw.textbbox((0, 0), label, font=font)
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+    tx = (size_px - tw) / 2.0 - bbox[0]
+    ty = (size_px - th) / 2.0 - bbox[1]
+    draw.text((tx, ty), label, fill="#FFFFFF", font=font)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
 
 
 class VisualizationDaemon:
@@ -33,6 +85,7 @@ class VisualizationDaemon:
         self._obstacle_velocities: List[np.ndarray] = []
         self._viz_string: str = ""
         self._path: List[np.ndarray] = []
+        self._pending_stations: Optional[tuple] = None
 
         self._hud = self.viz.viewer["/overlay/speed_text"]
         self._hud.set_transform(tf.translation_matrix([1.0, -0.5, 1.4]))
@@ -72,6 +125,58 @@ class VisualizationDaemon:
         with self._lock:
             self._path = pts.copy()
 
+    def publish_stations(
+        self,
+        stations: Dict[str, Any],
+        rail_z: float = 1.022,
+        tile_size: float = 0.16,
+    ) -> None:
+        """Queue colored, numbered square station markers to be rendered on the Meshcat daemon thread."""
+        with self._lock:
+            self._pending_stations = (dict(stations), float(rail_z), float(tile_size))
+
+    def _render_stations(
+        self,
+        stations: Dict[str, Any],
+        rail_z: float,
+        tile_size: float,
+    ) -> None:
+        fallback_palette = list(STATION_COLORS_HEX.values())
+        rot_upright = tf.rotation_matrix(np.pi / 2.0, [0.0, 0.0, 1.0])
+
+        for idx, name in enumerate(sorted(stations.keys())):
+            st = stations[name]
+            xyz = np.asarray(st.xyz if hasattr(st, "xyz") else st["xyz"], dtype=float)
+            fill_hex = STATION_COLORS_HEX.get(name, fallback_palette[idx % len(fallback_palette)])
+            color_int = int(fill_hex.lstrip("#"), 16)
+            digit = name.lstrip("Pp") or name
+
+            png_bytes = _make_station_tile_png(digit, fill_hex)
+            if png_bytes is not None:
+                mat = g.MeshBasicMaterial(
+                    map=g.ImageTexture(image=g.PngImage(png_bytes))
+                )
+            else:
+                mat = g.MeshLambertMaterial(color=color_int)
+
+            tile_node = self.viz.viewer[f"/stations/{name}/tile"]
+            tile_node.set_object(g.Box([tile_size, tile_size, 0.006]), mat)
+            T_tile = tf.translation_matrix([float(xyz[0]), float(xyz[1]), float(rail_z)]) @ rot_upright
+            tile_node.set_transform(T_tile)
+
+            # Vertical indicator stem connecting rail marker up to 3D tool0 target height
+            stem_node = self.viz.viewer[f"/stations/{name}/stem"]
+            pts = np.array(
+                [
+                    [float(xyz[0]), float(xyz[1]), float(rail_z)],
+                    [float(xyz[0]), float(xyz[1]), float(xyz[2])],
+                ],
+                dtype=float,
+            ).T
+            stem_node.set_object(
+                g.Line(g.PointsGeometry(pts), g.LineBasicMaterial(color=color_int))
+            )
+
     def _flush(self) -> None:
         if not self._lock.acquire(blocking=False):
             return
@@ -82,6 +187,9 @@ class VisualizationDaemon:
             obstacles_copy = [p.copy() for p in self._obstacles] if self._obstacles else None
             obs_vel_copy = [v.copy() for v in self._obstacle_velocities] if self._obstacle_velocities else None
             viz_string_copy = str(self._viz_string)
+
+            stations_copy = self._pending_stations
+            self._pending_stations = None
 
             path_src = self._path
             if path_src is None or len(path_src) == 0:
@@ -94,6 +202,9 @@ class VisualizationDaemon:
                 self._path = []
         finally:
             self._lock.release()
+
+        if stations_copy is not None:
+            self._render_stations(*stations_copy)
 
         if q_copy is not None:
             self.viz.display(q_copy)

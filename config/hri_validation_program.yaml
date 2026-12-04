@@ -40,8 +40,10 @@ controller:
   robot_capsule_radius: 0.025
   human_capsule_radius: 0.025
   load_from_csv: true
-  params_filename: "params_csv/best_10_trials_v2.csv"
+  params_filename: "params_csv/best_trials_capsule_no_tube.csv"
   rank: 1
+  # Optional: select a specific Optuna trial ID instead of rank (and comment out rank):
+  # trial_number: 8375
   dq_scale: 0.25
   ddq_scale: 0.125
 

@@ -170,7 +170,39 @@ python -m cbf_python.experiments.run_hri_validation --exp exp3_stratified_live -
 ```
 
 - Every time the operator's hand dwells within `0.15 m` of the cued station for `0.30 s`, a new station cue is printed immediately.
-- If you compare multiple parameter sets (`config/hri_validation_program.yaml`), keep `--seed 2026` identical across runs.
+- If you compare multiple parameter sets, keep `--seed 2026` identical across runs.
+
+---
+
+### Changing Controller Parameter File & Rank
+
+By default, `config/hri_validation_program.yaml` loads **`params_csv/best_trials_capsule_no_tube.csv`** with **`rank: 1`**. You can switch parameter files, ranks, or Optuna trial numbers in two ways:
+
+1. **Via CLI flags (recommended during a test session — no YAML edits required):**
+   ```bash
+   # Use the default file (best_trials_capsule_no_tube.csv) with rank 2 instead of rank 1
+   python -m cbf_python.experiments.run_hri_validation --exp exp3_stratified_live --rank 2
+
+   # Switch to a different parameter CSV file and pick rank 3
+   python -m cbf_python.experiments.run_hri_validation --exp exp3_stratified_live \
+     --params-file params_csv/best_10_trials_v2.csv --rank 3
+
+   # Select a specific Optuna trial number directly (overrides rank)
+   python -m cbf_python.experiments.run_hri_validation --exp exp3_stratified_live \
+     --params-file params_csv/best_trials_capsule_no_tube.csv --trial-number 2025
+   ```
+
+2. **Via `config/hri_validation_program.yaml` (persistent default):**
+   Edit the `controller:` section:
+   ```yaml
+   controller:
+     load_from_csv: true
+     params_filename: "params_csv/best_trials_capsule_no_tube.csv"
+     rank: 1
+     # Or comment out `rank` and select by Optuna trial number:
+     # trial_number: 8375
+   ```
+   *(The selected `params_filename`, `rank`, and `trial_number` are automatically recorded in each run's `run_metadata.yaml`.)*
 
 ---
 
