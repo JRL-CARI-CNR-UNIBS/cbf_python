@@ -31,9 +31,9 @@ How to use it
 Start this node in **Terminal 1** and leave it running while executing
 experiments with `run_hri_validation.py` in **Terminal 2**:
 
-    cd /home/galileo/projects/cbf_ws/cbf_python
-    source /opt/ros/jazzy/setup.bash
-    source /home/galileo/projects/python_venv/galileo_env/bin/activate
+    cd <path/to/cbf_python>
+    source /opt/ros/<ros_distro>/setup.bash
+    source <path/to/venv>/bin/activate
 
     python -m cbf_python.examples.hri_logger_node --output-dir results/hri_validation_program
 """

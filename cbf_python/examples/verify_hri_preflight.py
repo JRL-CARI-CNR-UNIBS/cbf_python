@@ -28,11 +28,11 @@ How it works
 
 How to use it
 -------------
-Activate ROS 2 Jazzy + virtualenv, then run from the repo root:
+Activate your ROS 2 environment and Python virtualenv, then run from the repo root:
 
-    cd /home/galileo/projects/cbf_ws/cbf_python
-    source /opt/ros/jazzy/setup.bash
-    source /home/galileo/projects/python_venv/galileo_env/bin/activate
+    cd <path/to/cbf_python>
+    source /opt/ros/<ros_distro>/setup.bash
+    source <path/to/venv>/bin/activate
 
     # 1. Offline kinematics & collision check (exit code 0 = PASS)
     python -m cbf_python.examples.verify_hri_preflight

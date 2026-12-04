@@ -33,12 +33,12 @@ It is organized into three experiments:
 
 ## 3. Environment Setup
 
-Run all commands from the repository root with the ROS 2 Jazzy environment and Python virtualenv sourced:
+Run all commands from the repository root with your ROS 2 environment and Python virtualenv sourced:
 
 ```bash
-cd /home/galileo/projects/cbf_ws/cbf_python
-source /opt/ros/jazzy/setup.bash
-source /home/galileo/projects/python_venv/galileo_env/bin/activate
+cd <path/to/cbf_python>
+source /opt/ros/<ros_distro>/setup.bash
+source <path/to/venv>/bin/activate
 ```
 
 *(If running via `ros2 run` or installed console scripts after pulling changes, rebuild/install the editable package first: `pip install -e . --no-deps` or `colcon build --packages-select cbf_python`.)*
@@ -97,9 +97,9 @@ Data logging is handled by the standalone `hri_logger_node` so the 500 Hz contro
 ### Terminal 1 — Start the Standalone Logger Node (Keep Running)
 
 ```bash
-cd /home/galileo/projects/cbf_ws/cbf_python
-source /opt/ros/jazzy/setup.bash
-source /home/galileo/projects/python_venv/galileo_env/bin/activate
+cd <path/to/cbf_python>
+source /opt/ros/<ros_distro>/setup.bash
+source <path/to/venv>/bin/activate
 python -m cbf_python.examples.hri_logger_node --output-dir results/hri_validation_program
 ```
 

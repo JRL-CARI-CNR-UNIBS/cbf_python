@@ -44,9 +44,9 @@ How to use it
 -------------
 Start `hri_logger_node` in Terminal 1, then run experiments in Terminal 2:
 
-    cd /home/galileo/projects/cbf_ws/cbf_python
-    source /opt/ros/jazzy/setup.bash
-    source /home/galileo/projects/python_venv/galileo_env/bin/activate
+    cd <path/to/cbf_python>
+    source /opt/ros/<ros_distro>/setup.bash
+    source <path/to/venv>/bin/activate
 
     # Offline blind-human replay (Experiment 1)
     python -m cbf_python.examples.run_hri_validation --exp exp1_blind_replay --controller optimal

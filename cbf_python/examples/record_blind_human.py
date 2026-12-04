@@ -28,9 +28,9 @@ How to use it
 -------------
 Ensure the UR10e is parked/powered off and only ZED/RealSense nodes are running:
 
-    cd /home/galileo/projects/cbf_ws/cbf_python
-    source /opt/ros/jazzy/setup.bash
-    source /home/galileo/projects/python_venv/galileo_env/bin/activate
+    cd <path/to/cbf_python>
+    source /opt/ros/<ros_distro>/setup.bash
+    source <path/to/venv>/bin/activate
 
     python -m cbf_python.examples.record_blind_human --duration 180 --seed 2026
 """
