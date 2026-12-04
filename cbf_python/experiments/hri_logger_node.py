@@ -86,7 +86,7 @@ class HriLoggerNode(Node):
         self.joint_names = list(joint_names)
         self.dof = len(self.joint_names)
 
-        # Mutex protecting file handles and state across ROS callback invocations
+        # Mutex protecting file handles, writers, and counters across callbacks
         self._lock = threading.Lock()
         self._active = False
         self._run_dir: Optional[Path] = None
@@ -102,7 +102,8 @@ class HriLoggerNode(Node):
         self._msg_counts: Dict[str, int] = {}
 
         # QoS profiles:
-        # - RELIABLE + TRANSIENT_LOCAL for start/stop and metadata
+        # - RELIABLE + TRANSIENT_LOCAL for start/stop and metadata so late joiners catch state
+        # - RELIABLE + VOLATILE for discrete episode summaries
         # - BEST_EFFORT + VOLATILE + depth=1000 for high-rate 500 Hz streams
         #   (compatible with both BEST_EFFORT sim publishers and RELIABLE robot drivers)
         qos_start = QoSProfile(
@@ -130,6 +131,7 @@ class HriLoggerNode(Node):
             durability=DurabilityPolicy.VOLATILE,
         )
 
+        # Register all topic subscriptions matching HriTopicPublisher and UR10e driver
         self.create_subscription(String, "hri_run_metadata", self._on_metadata, qos_meta)
         self.create_subscription(Bool, "test_start", self._on_test_start, qos_start)
         self.create_subscription(JointState, "joint_states", self._on_joint_states, qos_stream)
@@ -154,6 +156,7 @@ class HriLoggerNode(Node):
         ts_dir = datetime.now().strftime("%Y%m%d_%H%M%S")
         ts_file = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
 
+        # Build human-readable folder prefix from hri_run_metadata if available
         meta = dict(self._pending_meta)
         if "experiment" in meta:
             mode_tag = "live" if meta.get("use_bridge", False) else "sim"
@@ -165,6 +168,7 @@ class HriLoggerNode(Node):
         run_dir.mkdir(parents=True, exist_ok=True)
         self._run_dir = run_dir
 
+        # Write run_metadata.yaml capturing experiment parameters and status encoding
         meta_to_write = dict(meta)
         meta_to_write.setdefault("n_human_keypoints", self.n_human_keypoints)
         meta_to_write.setdefault("status_encoding", {k: int(v) for k, v in STATUS_ENCODING.items()})
@@ -172,6 +176,7 @@ class HriLoggerNode(Node):
         with open(run_dir / "run_metadata.yaml", "w", encoding="utf-8") as mf:
             yaml.safe_dump(meta_to_write, mf, sort_keys=False)
 
+        # Define filenames and headers for all 6 high-rate stream CSVs
         schemas = {
             "joint_states": (f"joint_states_{ts_file}.csv", joint_states_header(self.dof)),
             "reference_trajectory": (f"reference_trajectory_{ts_file}.csv", reference_trajectory_header(self.dof)),
@@ -190,11 +195,13 @@ class HriLoggerNode(Node):
             self._files[key] = f
             self._writers[key] = w
 
+        # Open the 7th CSV for per-episode KPI summaries
         ep_f = open(run_dir / f"episodes_summary_{ts_file}.csv", "w", newline="", encoding="utf-8")
         self._ep_writer = csv.DictWriter(ep_f, fieldnames=EPISODE_CSV_HEADER)
         self._ep_writer.writeheader()
         self._files["episodes_summary"] = ep_f
 
+        # Reset finite-difference history and row counters for the new recording
         self._prev_js_vel = None
         self._prev_js_t = None
         self._msg_counts = {k: 0 for k in list(schemas.keys()) + ["episodes_summary"]}
@@ -207,6 +214,7 @@ class HriLoggerNode(Node):
             self._close_run_files_locked()
 
     def _close_run_files_locked(self) -> None:
+        """Internal helper (expects self._lock held) to flush and close all CSV handles."""
         if not self._active and not self._files:
             return
         self._active = False
@@ -225,6 +233,7 @@ class HriLoggerNode(Node):
 
     # ---- ROS 2 Subscription Callbacks ----
     def _on_metadata(self, msg: String) -> None:
+        """Cache JSON experiment metadata before test_start=True arrives."""
         try:
             data = json.loads(msg.data)
             if isinstance(data, dict):
@@ -234,6 +243,7 @@ class HriLoggerNode(Node):
             self.get_logger().warn(f"Failed to parse hri_run_metadata: {exc}")
 
     def _on_test_start(self, msg: Bool) -> None:
+        """Open a new recording folder on True, or flush/close files on False."""
         with self._lock:
             if msg.data:
                 if self._active:
@@ -302,12 +312,15 @@ class HriLoggerNode(Node):
             self._msg_counts[key] += 1
 
     def _on_joint_target(self, msg: JointState) -> None:
+        """Record nominal planner reference trajectory."""
         self._write_joint_traj_msg("reference_trajectory", msg)
 
     def _on_joint_command(self, msg: JointState) -> None:
+        """Record CBF-filtered joint command."""
         self._write_joint_traj_msg("commanded_joints", msg)
 
     def _write_array_msg(self, key: str, msg: Float64MultiArray) -> None:
+        """Write a Float64MultiArray telemetry packet verbatim as a CSV row."""
         if not msg.data:
             return
         with self._lock:
@@ -326,6 +339,7 @@ class HriLoggerNode(Node):
         self._write_array_msg("ctrl_status", msg)
 
     def _on_episode_summary(self, msg: String) -> None:
+        """Append a completed or truncated episode summary row to episodes_summary CSV."""
         try:
             row = json.loads(msg.data)
         except Exception:
@@ -354,6 +368,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    # Initialize ROS 2 and launch the standalone logger node
     rclpy.init()
     node = HriLoggerNode(
         output_dir=Path(args.output_dir),
@@ -362,6 +377,7 @@ def main() -> None:
     )
 
     def _sigint(_signum: int, _frame: Any) -> None:
+        # Flush open CSVs immediately before interrupting rclpy.spin
         node.close_run_files()
         raise KeyboardInterrupt
 

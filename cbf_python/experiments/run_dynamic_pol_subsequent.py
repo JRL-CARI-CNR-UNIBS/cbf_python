@@ -1,4 +1,41 @@
-"""Runs multiple consecutive experiments evaluating polynomial and optimal controllers."""
+"""
+Sequential Multi-Controller Benchmark Runner
+============================================
+
+What this script does
+---------------------
+Runs consecutive offline simulation episodes comparing the baseline
+`BCFOptimalController` (`optimal`) and the adaptive `PolynomialOptimalController`
+(`polynomial`) against the exact same recorded human skeleton trajectory, and
+prints side-by-side summary statistics for each controller.
+
+How it works
+------------
+1. For each entry in `experiments` inside `main()`, `run_experiment()` loads
+   the controller configuration (`run.yaml` / `run_cbf_optimal.yaml` /
+   `run_dynamic_polynomial.yaml`) merged with `controller_defaults.yaml`.
+2. Instantiates either `PolynomialOptimalController` (which dynamically adapts
+   QP weights as a function of barrier margin `h`) or `BCFOptimalController`
+   (fixed weights).
+3. Sets up `FakeCommandBridge` using `skeleton_vectors_23.csv` and the camera-to-world
+   transform from `config/bridges.yaml`, plans the standard 9-waypoint benchmark
+   trajectory (`plan_path`), and homes the simulated arm.
+4. Executes the 500 Hz loop without real-time sleeping (as fast as CPU allows)
+   for `duration` seconds, collecting barrier margins, tracking error, risk
+   index, solve times, and infeasibility counts in `StatisticsCalculator`.
+5. Returns and prints the aggregated metrics dictionary for each benchmarked
+   controller.
+
+How to use it
+-------------
+Run directly from the repository root with your ROS 2 and Python environments active:
+
+    cd <path/to/cbf_python>
+    source /opt/ros/<ros_distro>/setup.bash
+    source <path/to/venv>/bin/activate
+
+    python -m cbf_python.experiments.run_dynamic_pol_subsequent
+"""
 
 import os
 import time
@@ -30,7 +67,8 @@ def run_experiment(
     duration: float = 30.0,
     config_file: str = "run.yaml",
 ) -> Dict[str, float]:
-    """Execute a single episode and return calculated metrics."""
+    """Execute a single offline benchmark episode and return calculated metrics."""
+    # --- 1. Load YAML Configs & Sharework Robot Model ---
     config = load_run_config("dynamic_polynomial", config_file)
     bridge_config = load_yaml("bridges.yaml")
 
@@ -39,6 +77,7 @@ def run_experiment(
     data = model.createData()
     tool_frame_id = model.getFrameId("ur10e_wrist_3_joint")
 
+    # --- 2. Instantiate Selected Controller (Adaptive Polynomial vs Fixed Optimal) ---
     base_defaults = load_yaml("controller_defaults.yaml")
     if controller_type == "polynomial":
         cfg = PolynomialControllerConfig()
@@ -53,6 +92,7 @@ def run_experiment(
             populate_controller_config(cfg, config["controller"])
         ctrl = BCFOptimalController(model_wrapper=model_wrapper, cfg=cfg, useCbf=True)
 
+    # --- 3. Initialize Simulated Human Bridge from Skeleton CSV ---
     fake_cfg = bridge_config.get("fake_bridge", {})
     csv_file = resolve_path(fake_cfg.get("csv_path", "skeleton_vectors/skeleton_vectors_23.csv"))
     cam_cfg = fake_cfg.get("camera_pose", {})
@@ -63,6 +103,7 @@ def run_experiment(
 
     bridge = FakeCommandBridge(UR10E_JOINTS, csv_path=str(csv_file), Tworld_to_cam=T_wc)
 
+    # --- 4. Plan Standard Benchmark Trajectory & Initialize Metrics ---
     q = HOME.copy()
     planner = SegmentedJointTrap(Dq_max=cfg.Dq_max * 0.25, DDq_max=cfg.DDq_max * 0.125)
     plan_path(planner, q)
@@ -73,13 +114,17 @@ def run_experiment(
     bring_robot_home(cfg, q, HOME, bridge, ctrl)
     ctrl.reset_state(HOME)
 
+    # --- 5. Fast Offline Simulation Loop (no real-time sleep) ---
     t = 0.0
     trajectory_time = 0.0
     while t < duration:
         loop_start = time.perf_counter()
+
+        # Fetch recorded human obstacle pose/vel/acc and nominal trajectory reference
         obs_pos, obs_vel, obs_acc = bridge.getObstacles(elapsed=t)
         nominal_q, nominal_Dq, nominal_DDq = planner.getMotionLaw(trajectory_time % T_total)
 
+        # Solve CBF-QP and advance simulated robot state
         out = ctrl.step(
             obs_pos=obs_pos,
             obs_vel=obs_vel,
@@ -92,6 +137,7 @@ def run_experiment(
         q = out["q"]
         bridge.sendCommand(q)
 
+        # Evaluate Cartesian tracking error, dynamic risk index, and cycle solve time
         end_eff_pos = out["end_effector_pos"]
         end_eff_vel = out["end_effector_vel"]
         trajectory_cart_err = float(np.linalg.norm(end_eff_pos - out["Tbt_nominal"].translation))
@@ -114,6 +160,7 @@ def run_experiment(
 
 
 def main() -> None:
+    # Define sequential (label, config_file, controller_type) scenarios to compare
     print("--- Running Sequential Benchmark Experiments ---")
     experiments = [
         ("optimal_base", "run_cbf_optimal.yaml", "optimal"),

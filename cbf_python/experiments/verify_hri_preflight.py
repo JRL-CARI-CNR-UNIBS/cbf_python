@@ -59,25 +59,32 @@ from cbf_python.utils.simulation_helpers import HOME, UR10E_JOINTS, compute_ee_p
 from cbf_python.utils.waypoint_task_manager import load_stations
 
 
-# Height of the top surface of rail_0 in Sharework world frame [m]
+# Height of the top surface of rail_0 in Sharework world frame [m].
+# All robot end-effector positions must remain strictly above this height.
 RAIL_TOP_Z = 1.015
+
 # Geometry objects excluded from UR10e-vs-environment collision checking:
-#   - ur10e*: robot's own links (we only check robot vs environment)
-#   - virtual_wall*: workspace bounding planes
-#   - cursor*: the overhead mount attached directly to the UR10e base
-#   - robotiq/rq_connector*: gripper hardware attached to the wrist
+#   - ur10e*              : robot's own links (we only check robot vs environment)
+#   - virtual_wall*       : non-physical workspace boundary planes
+#   - cursor*             : overhead gantry carriage directly touching ur10e_base_link
+#   - robotiq/rq_connector*: wrist gripper attachments fixed to the robot flange
 IGNORED_ENV_SUBSTRINGS = ("ur10e", "virtual_wall", "cursor", "robotiq", "rq_connector")
 
 
 def _setup_collision_pairs(cmodel: pin.GeometryModel) -> pin.GeometryData:
     """Register Pinocchio collision pairs between UR10e links and physical cell structures."""
+    # Clear any default URDF self-collision pairs so we only test UR10e vs physical cell obstacles
     cmodel.removeAllCollisionPairs()
+
+    # Partition geometry indices into robot link meshes and physical cell obstacles
     ur_geoms = [i for i, g in enumerate(cmodel.geometryObjects) if "ur10e" in g.name]
     env_geoms = [
         i
         for i, g in enumerate(cmodel.geometryObjects)
         if not any(tok in g.name for tok in IGNORED_ENV_SUBSTRINGS)
     ]
+
+    # Add every (robot_link, static_obstacle) pair to Pinocchio's collision model
     for ui in ur_geoms:
         for ei in env_geoms:
             cmodel.addCollisionPair(pin.CollisionPair(ui, ei))
@@ -95,13 +102,20 @@ def _check_config_state(
     fid: int,
 ) -> Tuple[bool, str]:
     """Check joint bounds, static collision, and rail clearance for a single pose q."""
+    # 1. Verify every joint angle lies within UR10e URDF position limits
     in_limits = bool(
         np.all(q >= model.lowerPositionLimit) and np.all(q <= model.upperPositionLimit)
     )
+
+    # 2. Evaluate world-frame 3D positions of tool0 (end-effector) and forearm_link (elbow)
     pt, _, _ = compute_ee_pose(q, model, data, tid)
     pf, _, _ = compute_ee_pose(q, model, data, fid)
+
+    # 3. Run Pinocchio geometry collision check (stops at first detected intersection)
     pin.computeCollisions(model, data, cmodel, cdata, q, True)
     in_col = any(r.isCollision() for r in cdata.collisionResults)
+
+    # Pose passes only if within limits, collision-free, and tool0 is above the table rail
     ok = in_limits and (not in_col) and (pt[2] > RAIL_TOP_Z)
     status = "PASS" if ok else "FAIL"
     msg = (
@@ -127,6 +141,7 @@ def _check_transition(
     n_samples: int = 25,
 ) -> Tuple[bool, float, float, str]:
     """Sample a single-segment SegmentedJointTrap transition and check collisions/clearance."""
+    # Plan the exact single-segment trapezoidal joint trajectory used at runtime
     planner = SegmentedJointTrap(Dq_max=dq_max, DDq_max=ddq_max)
     planner.addWayPoint(q_a)
     planner.addWayPoint(q_b)
@@ -136,6 +151,7 @@ def _check_transition(
     min_forearm_z = math.inf
     collided = False
 
+    # Sample n_samples uniformly along [0, T] and inspect FK height + collisions at each sample
     for s in np.linspace(0.0, T, n_samples):
         qs, _, _ = planner.getMotionLaw(float(s))
         pt, _, _ = compute_ee_pose(qs, model, data, tid)
@@ -162,10 +178,11 @@ def _check_ros_streams(cfg_file: str) -> bool:
     target_name = jb_cfg.get("target_name", "ur10e_wrist_3_joint")
     threshold = float(jb_cfg.get("threshold", 1.1))
 
-    # Instantiate bridge strictly to read subscriptions; never switch controllers here
+    # Instantiate bridge strictly to listen to topics; never switch controllers or send commands
     bridge = JointStateCommandBridge(ordered_joint_names=UR10E_JOINTS, threshold=threshold)
     ok_all = True
     try:
+        # Wait up to 3 s for /joint_states from the UR10e ROS 2 driver
         q_check = bridge.wait_for_first_state(target_name, timeout=3.0)
         if math.isnan(q_check):
             print("[FAIL] ROS /joint_states not received within 3.0 s.")
@@ -173,6 +190,7 @@ def _check_ros_streams(cfg_file: str) -> bool:
         else:
             print(f"[PASS] ROS /joint_states active (q={np.round(bridge.getPositions(), 3)}).")
 
+        # Allow a brief window for ZED/RealSense skeleton messages to arrive, then inspect buffer
         time.sleep(0.6)
         obs_p, _, _ = bridge.getObstacles(max_age_sec=0.5)
         if obs_p.shape[0] == 0:
@@ -180,6 +198,7 @@ def _check_ros_streams(cfg_file: str) -> bool:
         else:
             print(f"[PASS] Live human keypoints active: {obs_p.shape[0]} points received.")
     finally:
+        # Cleanly tear down background ROS executor and rclpy context
         bridge.shutdown()
         if rclpy.ok():
             rclpy.shutdown()
@@ -192,6 +211,7 @@ def main() -> None:
     parser.add_argument("--check-ros", action="store_true", help="Also perform read-only ROS 2 topic check.")
     args = parser.parse_args()
 
+    # Load experiment stations and kinematic limits from YAML
     prog_cfg = load_yaml(args.config)
     defaults = load_yaml("controller_defaults.yaml")
     stations = load_stations(prog_cfg)
@@ -203,14 +223,17 @@ def main() -> None:
     dq_max = np.asarray(defaults["Dq_max"], dtype=np.float64) * dq_scale
     ddq_max = np.asarray(defaults["DDq_max"], dtype=np.float64) * ddq_scale
 
+    # Build Sharework Pinocchio model and collision data
     mw = loadSharework(UR10E_JOINTS)
     model = mw.model
     data = model.createData()
     cdata = _setup_collision_pairs(mw.collision_model)
 
+    # Resolve tool0 and forearm_link frame IDs (with or without ur10e_ prefix)
     tid = model.getFrameId("ur10e_tool0") if model.existFrame("ur10e_tool0") else model.getFrameId("tool0")
     fid = model.getFrameId("ur10e_forearm_link") if model.existFrame("ur10e_forearm_link") else model.getFrameId("forearm_link")
 
+    # --- Section 1: Static station poses (HOME + P1..P6) ---
     print("=== 1. Static Station & Joint Limit Checks ===")
     all_ok = True
     ok, msg = _check_config_state("HOME", HOME, model, data, mw.collision_model, cdata, tid, fid)
@@ -223,6 +246,7 @@ def main() -> None:
         print(" ", msg)
         all_ok = all_ok and ok
 
+    # --- Section 2: All 42 pairwise dynamic transitions ---
     print("\n=== 2. Pairwise SegmentedJointTrap Trajectory Checks ===")
     names = sorted(stations.keys())
     failures: List[str] = []
@@ -270,6 +294,7 @@ def main() -> None:
         print(f"  [PASS] {total_checked}/{total_checked} transitions (30 station pairs + 12 HOME) collision-free.")
         print(f"         min tool0 z = {min_tool_z_global:.3f} m, min forearm z = {min_forearm_z_global:.3f} m (rail_0 top = {RAIL_TOP_Z:.3f} m).")
 
+    # --- Section 3: Optional live ROS 2 topic verification ---
     if args.check_ros:
         print("\n=== 3. Read-Only ROS 2 Stream Check ===")
         ros_ok = _check_ros_streams(args.config)

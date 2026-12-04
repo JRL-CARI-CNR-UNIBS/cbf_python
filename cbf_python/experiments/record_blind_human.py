@@ -65,6 +65,7 @@ def _sigint_handler(signum: int, frame: object) -> None:
 
 
 def main() -> None:
+    # --- 1. Parse CLI arguments ---
     parser = argparse.ArgumentParser(description="Record blind-human 6-station reaches for Experiment 1.")
     parser.add_argument("--config", default="hri_validation_program.yaml", help="YAML config filename in config/.")
     parser.add_argument("--duration", type=float, default=180.0, help="Recording duration in seconds.")
@@ -77,12 +78,14 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    # --- 2. Load stations and arrival thresholds from YAML ---
     prog_cfg = load_yaml(args.config)
     stations = load_stations(prog_cfg)
     tm_cfg = prog_cfg.get("task_manager", {})
     arr_rad = float(tm_cfg.get("human_arrival_radius_m", 0.15))
     arr_dwell = float(tm_cfg.get("human_arrival_dwell_s", 0.30))
 
+    # Build output file path inside skeleton_vectors/ unless --output overrides it
     if args.output:
         out_path = Path(args.output)
     else:
@@ -92,7 +95,9 @@ def main() -> None:
 
     signal.signal(signal.SIGINT, _sigint_handler)
 
-    # Read-only bridge used purely to receive TF-transformed world-frame skeleton keypoints
+    # --- 3. Initialize read-only ROS 2 skeleton listener + seeded station RNG ---
+    # JointStateCommandBridge transforms ZED/RealSense keypoints into world frame via TF.
+    # We never call switch_to_forward_position_controller_service() or sendCommand().
     bridge = JointStateCommandBridge(ordered_joint_names=UR10E_JOINTS, threshold=1.1)
     rng = np.random.default_rng(args.seed)
     station_names = sorted(stations.keys())
@@ -104,6 +109,7 @@ def main() -> None:
     print(f"Recording for {args.duration:.1f} s at {args.hz:.0f} Hz -> {out_path}")
     print(f"\n>>> REACH TO [{curr_target}] (zone={stations[curr_target].zone.upper()}, y={stations[curr_target].xyz[1]:+.2f} m) <<<")
 
+    # --- 4. Fixed-rate sampling loop ---
     dt = 1.0 / max(1.0, args.hz)
     t_start = time.monotonic()
     dwell = 0.0
@@ -124,8 +130,9 @@ def main() -> None:
             if k > max_kp:
                 max_kp = k
 
-            # Include is_world_frame=1 (ignored by PoseReader's _x/_y/_z parser,
-            # detected by run_hri_validation.py to skip T_wc camera transformation).
+            # Pack all detected keypoints into PoseReader-compatible column names.
+            # is_world_frame=1 is ignored by PoseReader's _x/_y/_z parser and tells
+            # run_hri_validation.py not to re-apply the camera-to-world transform T_wc.
             row = {"time": round(t_rel, 5), "is_world_frame": 1}
             for i in range(k):
                 row[f"keypoint{i:02d}_x"] = float(obs_p[i, 0])
@@ -140,7 +147,7 @@ def main() -> None:
             if k > 0:
                 rows.append(row)
 
-            # Check whether the operator's hand reached the cued station (6.0 s fallback)
+            # Check whether any finite keypoint has dwelled near the cued station
             cue_elapsed += dt
             target_xyz = stations[curr_target].xyz
             arrived = False
@@ -154,6 +161,7 @@ def main() -> None:
                         dwell = 0.0
                     arrived = dwell >= arr_dwell
 
+            # Advance cue on arrival OR after 6.0 s timeout so recording never hangs
             if arrived or cue_elapsed >= 6.0:
                 dwell = 0.0
                 cue_elapsed = 0.0
@@ -164,14 +172,17 @@ def main() -> None:
                     f"(zone={stations[curr_target].zone.upper()}, y={stations[curr_target].xyz[1]:+.2f} m) <<<"
                 )
 
+            # Sleep remainder of sampling period to maintain steady --hz cadence
             rest = dt - (time.monotonic() - loop_t)
             if rest > 0:
                 time.sleep(rest)
     finally:
+        # Always shut down ROS bridge cleanly even on early Ctrl+C
         bridge.shutdown()
         if rclpy.ok():
             rclpy.shutdown()
 
+    # --- 5. Export recorded trajectory to CSV ---
     if not rows:
         print("\n[ERROR] No skeleton frames were recorded! Verify ZED/RealSense obstacle topics are publishing.")
         return

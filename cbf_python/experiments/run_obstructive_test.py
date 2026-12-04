@@ -1,4 +1,39 @@
-"""Obstructive Obstacle Injection Test runner."""
+"""
+Obstructive Obstacle Injection Test Runner
+==========================================
+
+What this script does
+---------------------
+Evaluates the `BCFOptimalController` under worst-case synthetic obstructive
+obstacles that intentionally move into the robot end-effector's nominal path,
+testing braking/time-scaling responsiveness, soft-tube deviation, and QP
+feasibility both offline (simulated) and on live UR10e hardware.
+
+How it works
+------------
+1. Loads the `obstructive_test` section from `config/run.yaml` (merged with
+   `common` defaults and `controller_defaults.yaml`), including obstacle spawner
+   parameters (`spawn_freq`, `d_objective`, `v_ref`, `enable_spawn`).
+2. Connects either `JointStateCommandBridge` (if `use_bridge=True`) or
+   `FakeCommandBridge` (`use_bridge=False`), plans the standard 9-waypoint
+   `SegmentedJointTrap` benchmark trajectory (`plan_path`), and homes the arm.
+3. Inside the 500 Hz loop, calls `generate_obs_state_h_fixed()` to spawn and
+   steer synthetic dynamic obstacles directly toward the end-effector's active
+   trajectory, solves the CBF-QP via `ctrl.step()`, and computes the dynamic
+   risk index `S_index` and timing/safety statistics.
+4. Optionally visualizes the robot and obstacle velocity vectors in Meshcat and
+   displays a 4-panel summary plot (`make_summary_figure`) at the end.
+
+How to use it
+-------------
+Adjust settings under `obstructive_test:` in `config/run.yaml`, then run:
+
+    cd <path/to/cbf_python>
+    source /opt/ros/<ros_distro>/setup.bash
+    source <path/to/venv>/bin/activate
+
+    python -m cbf_python.experiments.run_obstructive_test
+"""
 
 from datetime import datetime
 import functools
@@ -37,6 +72,7 @@ stop_event = threading.Event()
 
 
 def _sigint_handler(bridge: Any, signum: int, frame: Any) -> None:
+    """Stop the control loop and shut down the robot/sim bridge on Ctrl+C."""
     print("\nInterrupt received! Shutting down gracefully...")
     stop_event.set()
     if bridge is not None:
@@ -47,6 +83,7 @@ def _sigint_handler(bridge: Any, signum: int, frame: Any) -> None:
 
 
 def main(config_file: str = "run.yaml") -> None:
+    # --- 1. Load YAML Configuration & Spawner Settings ---
     config = load_run_config("obstructive_test", config_file)
     bridge_config = load_yaml("bridges.yaml")
 
@@ -62,6 +99,7 @@ def main(config_file: str = "run.yaml") -> None:
     v_ref = float(spawner_cfg.get("v_ref", 0.1))
     enable_spawn = bool(spawner_cfg.get("enable_spawn", True))
 
+    # --- 2. Load Sharework Model & Configure BCFOptimalController ---
     model_wrapper = loadSharework(UR10E_JOINTS)
     model = model_wrapper.model
     data = model.createData()
@@ -72,6 +110,7 @@ def main(config_file: str = "run.yaml") -> None:
     if "controller" in config:
         populate_controller_config(cfg, config["controller"])
 
+    # Scale per-joint trajectory tube limits from delta_deg (shoulder -> wrist)
     delta_deg = float(config.get("controller", {}).get("delta_deg", 4.5))
     cfg.delta_q_max[0:2] = np.deg2rad(np.array([1, 1], dtype=np.float64) * delta_deg)
     cfg.delta_q_max[2:4] = np.deg2rad(np.array([1, 1], dtype=np.float64) * delta_deg) * 2
@@ -79,11 +118,13 @@ def main(config_file: str = "run.yaml") -> None:
 
     ctrl = BCFOptimalController(model_wrapper=model_wrapper, cfg=cfg, useCbf=True, keypoint_to_log=-1)
 
+    # --- 3. Initialize Hardware or Simulated Command Bridge ---
     target_name = bridge_config.get("joint_bridge", {}).get("target_name", "ur10e_wrist_3_joint")
     tool_frame_id = model.getFrameId(target_name)
     bridge: Any = None
 
     if use_bridge:
+        # Live hardware mode: wait for /joint_states and activate forward position controller
         threshold = float(bridge_config.get("joint_bridge", {}).get("threshold", 1.1))
         bridge = JointStateCommandBridge(ordered_joint_names=UR10E_JOINTS, threshold=threshold)
         first_joint_position = bridge.wait_for_first_state(target_name, timeout=5.0)
@@ -94,6 +135,7 @@ def main(config_file: str = "run.yaml") -> None:
         first_joint_position = bridge.getPositions()
         bridge.switch_to_forward_position_controller_service()
     else:
+        # Offline simulation mode: instantiate FakeCommandBridge (obstacles overridden below)
         fake_cfg = bridge_config.get("fake_bridge", {})
         csv_file = resolve_path(fake_cfg.get("csv_path", "skeleton_vectors/skeleton_vectors_23.csv"))
         cam_cfg = fake_cfg.get("camera_pose", {})
@@ -115,6 +157,7 @@ def main(config_file: str = "run.yaml") -> None:
         first_joint_position = HOME.copy()
         signal.signal(signal.SIGINT, functools.partial(_sigint_handler, bridge))
 
+    # --- 4. Optional Meshcat 3D Visualizer ---
     viz_daemon: Optional[VisualizationDaemon] = None
     if show_data:
         viz = MeshcatVisualizer(model_wrapper.model, model_wrapper.collision_model, model_wrapper.visual_model)
@@ -122,6 +165,7 @@ def main(config_file: str = "run.yaml") -> None:
         viz.loadViewerModel()
         viz_daemon = VisualizationDaemon(viz=viz, refresh_hz=60.0)
 
+    # --- 5. Plan Benchmark Path & Home the Robot ---
     q = first_joint_position.copy()
     planner = SegmentedJointTrap(Dq_max=cfg.Dq_max * 0.25, DDq_max=cfg.DDq_max * 0.125)
     plan_path(planner, q)
@@ -133,6 +177,7 @@ def main(config_file: str = "run.yaml") -> None:
     ctrl.reset_state(HOME)
     q = HOME.copy()
 
+    # --- 6. Initialize Loop State, Synthetic Obstacle Buffers & Log Lists ---
     t = 0.0
     trajectory_time = 0.0
     cycles = 0
@@ -148,14 +193,17 @@ def main(config_file: str = "run.yaml") -> None:
     trj_error_log: List[float] = []
     scaling_log: List[float] = []
 
+    # --- 7. Main 500 Hz Control & Obstacle-Injection Loop ---
     print(f"Starting Obstructive Test Control Loop for duration = {duration}s...")
     while t < duration and not stop_event.is_set():
         loop_start = time.perf_counter()
         nominal_q, nominal_Dq, nominal_DDq = planner.getMotionLaw(trajectory_time % T_total)
 
+        # Compute current end-effector position and linear velocity for obstacle targeting
         p_ee, _, _ = compute_ee_pose(q, model, data, tool_frame_id)
         twist_ee = pin.getFrameVelocity(model, data, tool_frame_id, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED)
 
+        # Periodically spawn/steer an obstructive virtual obstacle toward the robot EE
         obs_positions, obs_velocities, enable_spawn, count_move = generate_obs_state_h_fixed(
             obstacle_positions=obs_positions,
             obstacle_velocities=obs_velocities,
@@ -173,6 +221,7 @@ def main(config_file: str = "run.yaml") -> None:
             ee_vel=twist_ee.linear,
         )
 
+        # Solve CBF-QP and send filtered joint command
         out = ctrl.step(
             obs_pos=obs_positions,
             obs_vel=obs_velocities,
@@ -185,6 +234,7 @@ def main(config_file: str = "run.yaml") -> None:
         q = out["q"]
         bridge.sendCommand(q)
 
+        # Compute Cartesian tracking error and dynamic risk index S_index
         end_eff_pos = out["end_effector_pos"]
         end_eff_vel = out["end_effector_vel"]
         trajectory_cart_err = float(np.linalg.norm(end_eff_pos - out["Tbt_nominal"].translation))
@@ -197,6 +247,7 @@ def main(config_file: str = "run.yaml") -> None:
             obs_accelerations=obs_accelerations,
         )
 
+        # Record metrics and update Meshcat HUD
         elapsed = time.perf_counter() - loop_start
         stats.update(out, trajectory_cart_err, s_index, elapsed, out.get("unfeasible", "FEASIBLE"), end_eff_pos)
 
@@ -212,6 +263,7 @@ def main(config_file: str = "run.yaml") -> None:
             hud_text = f"Scaling: {out['Dtrajectory_time']:.2f}\nh_min: {out['h_min']:.3f}m"
             viz_daemon.push_state(q=q, Tgoal=out["Tbt_nominal"], obstacles=[p for p in obs_positions], obstacle_velocities=[v for v in obs_velocities], viz_string=hud_text)
 
+        # Advance clocks and enforce 2 ms loop period
         t += cfg.Tc
         trajectory_time = out["trajectory_time"]
 
@@ -219,6 +271,7 @@ def main(config_file: str = "run.yaml") -> None:
         if rest > 0:
             time.sleep(rest)
 
+    # --- 8. Print Summary Statistics, Plot Results & Clean Up ---
     print("\n--- Execution Finished ---")
     print(stats)
 

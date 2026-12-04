@@ -122,6 +122,8 @@ def _compute_true_clearance(
     c_margin: float,
 ) -> tuple[float, float]:
     """Compute true (d_min, h_min) externally when running unfiltered --controller nominal."""
+    # Because nominal mode calls ctrl.step() with empty obstacles, we must evaluate
+    # actual robot-to-human separation separately for fair safety comparison.
     if obs_pos is None or obs_pos.size == 0:
         return 999.0, 999.0
     valid = np.all(np.isfinite(obs_pos), axis=1)
@@ -139,6 +141,7 @@ def _compute_true_clearance(
 
 
 def main() -> None:
+    # --- 0. Parse CLI arguments ---
     exp_choices = [
         "exp1_blind_replay",
         "exp2a_disjoint",
@@ -180,7 +183,7 @@ def main() -> None:
     ctrl_over = dict(prog_cfg.get("controller", {}))
     log_cfg = dict(prog_cfg.get("logging", {}))
 
-    # Hard safety interlock: never run CBF-OFF on physical hardware
+    # Hard safety interlock: never allow CBF-OFF (--controller nominal) on physical hardware
     use_bridge = bool(exp_cfg.get("use_bridge", False)) and (not args.sim)
     if args.controller == "nominal" and use_bridge:
         print("[SAFETY BLOCK] Refusing to run '--controller nominal' (CBF OFF) on real hardware! Use --sim or exp1_blind_replay.")
@@ -188,12 +191,12 @@ def main() -> None:
 
     duration = float(args.duration if args.duration is not None else exp_cfg.get("duration", 60.0))
 
-    # 1. Load Sharework Robot Model (UR10e + cell geometry)
+    # --- 1. Load Sharework Robot Model (UR10e + cell geometry) ---
     mw = loadSharework(UR10E_JOINTS)
     model = mw.model
     data = model.createData()
 
-    # 2. Configure BCFOptimalController (base defaults -> YAML overrides -> best Optuna CSV)
+    # --- 2. Configure BCFOptimalController (base defaults -> YAML overrides -> best Optuna CSV) ---
     cfg = ControllerConfig()
     populate_controller_config(cfg, base_defaults)
     populate_controller_config(cfg, ctrl_over)
@@ -212,6 +215,7 @@ def main() -> None:
     use_cbf = args.controller == "optimal"
     ctrl = BCFOptimalController(model_wrapper=mw, cfg=cfg, useCbf=use_cbf, keypoint_to_log=-1)
 
+    # Create task manager handling station scheduling, arrival detection, and episode KPIs
     dq_scale = float(ctrl_over.get("dq_scale", 0.25))
     ddq_scale = float(ctrl_over.get("ddq_scale", 0.125))
     task_mgr = WaypointTaskManager(
@@ -224,13 +228,14 @@ def main() -> None:
         seed_override=args.seed,
     )
 
-    # 3. Setup Bridge (Real ROS 2 Hardware vs Offline FakeCommandBridge)
+    # --- 3. Setup Bridge (Real ROS 2 Hardware vs Offline FakeCommandBridge) ---
     target_name = bridge_config.get("joint_bridge", {}).get("target_name", "ur10e_wrist_3_joint")
     tool_frame_id = model.getFrameId(target_name)
     bridge: Any = None
     ros_inited_here = False
 
     if use_bridge:
+        # Connect to UR10e /joint_states, ZED/RealSense skeleton topics, and forward controller
         threshold = float(bridge_config.get("joint_bridge", {}).get("threshold", 1.1))
         bridge = JointStateCommandBridge(ordered_joint_names=UR10E_JOINTS, threshold=threshold)
         first_pos = bridge.wait_for_first_state(target_name, timeout=5.0)
@@ -242,6 +247,7 @@ def main() -> None:
         q_start = bridge.getPositions()
         bridge.switch_to_forward_position_controller_service()
     else:
+        # Offline simulation: replay recorded human skeleton CSV via FakeCommandBridge
         fake_cfg = bridge_config.get("fake_bridge", {})
         csv_rel = args.csv or exp_cfg.get("csv_path", fake_cfg.get("csv_path", "skeleton_vectors/skeleton_vectors_23.csv"))
         csv_file = resolve_path(csv_rel)
@@ -271,7 +277,7 @@ def main() -> None:
         q_start = HOME.copy()
         signal.signal(signal.SIGINT, functools.partial(_sigint_handler, bridge))
 
-    # 4. Prepare Metadata & ROS Topic Publisher for Standalone hri_logger_node
+    # --- 4. Prepare Metadata & ROS Topic Publisher for Standalone hri_logger_node ---
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     n_human_keypoints = int(log_cfg.get("n_human_keypoints", 20))
     publish_ros_topics = (not args.no_ros_logs) and bool(log_cfg.get("publish_ros_topics", True))
@@ -289,7 +295,7 @@ def main() -> None:
         "status_encoding": {k: int(v) for k, v in STATUS_ENCODING.items()},
     }
 
-    # 5. Optional Meshcat 3D Viewer
+    # --- 5. Optional Meshcat 3D Viewer ---
     viz_daemon: Optional[VisualizationDaemon] = None
     if not args.no_viz:
         viz = MeshcatVisualizer(mw.model, mw.collision_model, mw.visual_model)
@@ -297,7 +303,7 @@ def main() -> None:
         viz.loadViewerModel()
         viz_daemon = VisualizationDaemon(viz=viz, refresh_hz=60.0)
 
-    # 6. Move Robot Safely to HOME and Initialize First Segment
+    # --- 6. Move Robot Safely to HOME and Initialize First Segment ---
     bring_robot_home(cfg, q_start, HOME, bridge, ctrl)
     ctrl.reset_state(HOME)
     q = HOME.copy()
@@ -326,17 +332,17 @@ def main() -> None:
     )
     pub.start(run_metadata)
 
-    # 7. Main 500 Hz Control Loop
+    # --- 7. Main 500 Hz Control Loop ---
     try:
         while t < duration and not stop_event.is_set():
             loop_start = time.perf_counter()
 
+            # 7a. Read current human skeleton keypoints and nominal trajectory point
             obs_pos, obs_vel, obs_acc = bridge.getObstacles(elapsed=t)
             nom_q, nom_dq, nom_ddq = planner.getMotionLaw(ctrl.trajectory_time)
 
+            # 7b. Solve CBF-QP (or run unfiltered nominal baseline offline)
             if args.controller == "nominal":
-                # Pure nominal baseline: disable both CBF constraints and proximity scaling,
-                # then compute true obstacle clearance externally for fair comparison.
                 ctrl.set_ref_scaling(1.0)
                 empty = np.zeros((0, 3), dtype=float)
                 out = ctrl.step(
@@ -362,12 +368,13 @@ def main() -> None:
                 d_true = float(out["d_min"])
                 h_true = float(out["h_min"])
 
+            # 7c. Dispatch command to robot/sim bridge and time QP execution
             q = out["q"]
             bridge.sendCommand(q)
             ee_pos = out["end_effector_pos"]
             solve_ms = (time.perf_counter() - loop_start) * 1000.0
 
-            # Warn once if tool0 approaches the static table/rail/column envelope
+            # 7d. Warn once if tool0 approaches the static table/rail/column envelope
             if (ee_pos[2] < min_z_guard or abs(ee_pos[1]) > max_y_guard) and not guardrail_warned:
                 guardrail_warned = True
                 print(
@@ -375,7 +382,7 @@ def main() -> None:
                     f"z={ee_pos[2]:.3f}m (min {min_z_guard:.2f}m), y={ee_pos[1]:+.3f}m (max |y| {max_y_guard:.2f}m)"
                 )
 
-            # Broadcast telemetry to standalone hri_logger_node (no local disk I/O)
+            # 7e. Broadcast telemetry to standalone hri_logger_node (no local disk I/O)
             pub.publish_step(
                 t=t,
                 cmd_q=q,
@@ -396,6 +403,7 @@ def main() -> None:
                 status_str=str(out.get("unfeasible", "FEASIBLE")),
             )
 
+            # 7f. Advance human cueing, robot target switching, and episode KPIs
             switched, human_cue, ep_row = task_mgr.step_update(
                 dt=cfg.Tc,
                 q=q,
@@ -425,6 +433,7 @@ def main() -> None:
                     f"ratio={ep_row['time_ratio']:.2f} | h_min={ep_row['h_min_m']:+.3f}m | max_eps={ep_row['max_eps_rad']:.4f}"
                 )
 
+            # 7g. Update 3D Meshcat visualization (non-blocking 60 Hz background thread)
             if viz_daemon:
                 hud = (
                     f"Exp: {args.exp} ({args.controller})\n"
@@ -439,12 +448,13 @@ def main() -> None:
                     viz_string=hud,
                 )
 
+            # 7h. Advance simulation clock and sleep remainder of 2 ms cycle
             t += cfg.Tc
             rest = cfg.Tc - (time.perf_counter() - loop_start)
             if rest > 0:
                 time.sleep(rest)
     finally:
-        # Flush any in-progress episode before signaling test_start=False
+        # Flush any in-progress episode before signaling test_start=False to hri_logger_node
         partial_row = task_mgr.flush_partial_episode()
         pub.publish_episode(partial_row)
         pub.close()
