@@ -6,7 +6,7 @@ database:
   sqlite_path: "optuna_gpr_grid.db"
 
 study:
-  name_prefix: "gpr_slice"
+  name_prefix: "gpr_slice_capsule"
   n_trials: 1000
   n_jobs: 4
   timeout: 300.0
@@ -15,9 +15,27 @@ study:
 episode:
   Tc: 0.002
   duration: 2.0  # 2.0 second high-resolution encounter slice
+  delta_deg: 4.5  # Fixed hard-tube half-width [deg] matching controller_defaults.yaml
   alpha_cart_error: 2.0  # Weight on Cartesian path error inside performance metric
-  warning_h_threshold: 0.20  # Distance threshold [m] inside which directional velocity is penalized
-  cruise_t_start: 1.30  # Time into nominal trajectory for high-speed cruising flight (~0.69 m/s)
+  cruise_t_start: 1.30  # Time into nominal trajectory for high-speed cruising flight (~0.70 m/s)
+
+controller:
+  C_0: 0.10
+  use_soft_tube: false
+  # Robust Covariance Parameters (99.9% Gaussian confidence)
+  beta: 3.291
+  sigma_p: 0.015
+  sigma_v: 0.072
+  sigma_a: 0.196
+  # Volumetric Capsule Distance Model
+  use_capsules: true
+  robot_capsule_radius: 0.025
+  human_capsule_radius: 0.025
+  robot_links:
+    - "forearm_link"
+    - "wrist_1_link"
+    - "wrist_2_link"
+    - "tool0"
 
 # Oversampled 2D grid definition for interaction regimes (h, v_rel)
 grid:
@@ -58,6 +76,8 @@ ranges:
   lambda_vel: [0.01, 100.0]
   lambda_acc: [1.0e-11, 1.0e-4]
   lambda_scaling: [5.0, 500.0]
+  # lambda_tube: [1.0e3, 1.0e7]
   gamma: [0.5, 15.0]
-  delta_deg: [1.0, 10.0]
+  # delta_deg is fixed via episode.delta_deg under hard tube (use_soft_tube: false) unless re-enabled:
+  # delta_deg: [1.0, 10.0]
 

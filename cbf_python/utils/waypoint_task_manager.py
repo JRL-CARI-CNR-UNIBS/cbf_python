@@ -133,11 +133,13 @@ class WaypointTaskManager:
         seed = int(seed_override if seed_override is not None else exp_cfg.get("seed", 2026))
         self.rng = np.random.default_rng(seed)
 
-        # Settlement, human-arrival, and stall/yield thresholds from YAML
+        # Settlement, human-arrival, retreat, and stall/yield thresholds from YAML
         self.robot_pos_tol = float(tm_cfg.get("robot_goal_pos_tol_rad", 0.02))
         self.robot_vel_tol = float(tm_cfg.get("robot_goal_vel_tol_rad_s", 0.05))
         self.human_arr_rad = float(tm_cfg.get("human_arrival_radius_m", 0.15))
         self.human_arr_dwell = float(tm_cfg.get("human_arrival_dwell_s", 0.30))
+        self.human_retreat_x = float(tm_cfg.get("human_retreat_x_m", 0.60))
+        self.human_retreat_dwell = float(tm_cfg.get("human_retreat_dwell_s", 0.30))
         self.stall_scale_thresh = float(tm_cfg.get("stall_scaling_thresh", 0.05))
         self.stall_timeout = float(tm_cfg.get("stall_timeout_s", 3.0))
         self.shared_goal_rad = float(tm_cfg.get("shared_goal_radius_m", 0.70))
@@ -154,6 +156,7 @@ class WaypointTaskManager:
         self.r_start: str = "HOME"
         self.r_goal: str = "P1"
         self.h_goal: str = "P5"
+        self.human_phase: str = "REACH"
         self.scenario_class: str = "disjoint"
 
         # Indices / state flags for deterministic Tier 1 experiments
@@ -163,6 +166,7 @@ class WaypointTaskManager:
 
         # Dwell / stall timers [s]
         self._human_dwell_s = 0.0
+        self._retreat_dwell_s = 0.0
         self._human_hold_s = 0.0
         self._stall_timer_s = 0.0
 
@@ -215,10 +219,17 @@ class WaypointTaskManager:
             self.r_start = "HOME"
             self.scenario_class = self._classify_pair(self.r_start, self.r_goal, self.h_goal)
 
+        self.human_phase = "REACH"
+        self._human_dwell_s = 0.0
+        self._retreat_dwell_s = 0.0
         self.planner, self.T_nom = self.plan_segment(q_current, self.stations[self.r_goal].q_rad)
         self._reset_episode_accumulators()
         cue_msg = self.format_human_cue()
         return self.planner, self.T_nom, cue_msg
+
+    def current_display_cue(self) -> str:
+        """Return the cue string currently shown on the operator monitor ('P1'..'P6' or 'RETREAT')."""
+        return "RETREAT" if self.human_phase == "RETREAT" else self.h_goal
 
     def format_human_cue(self) -> str:
         """Return an unambiguous operator cue showing ONLY the human target station."""
@@ -227,6 +238,10 @@ class WaypointTaskManager:
             f"\n>>> OPERATOR CUE: REACH TO [{st.name}] "
             f"(zone={st.zone.upper()}, y={st.xyz[1]:+.2f} m, x={st.xyz[0]:+.2f} m) <<<"
         )
+
+    def format_retreat_cue(self) -> str:
+        """Return the operator cue instructing withdrawal behind the workbench."""
+        return f"\n>>> OPERATOR CUE: RETREAT (withdraw behind workbench, x >= {self.human_retreat_x:.2f} m) <<<"
 
     def _classify_pair(self, r_start: str, r_goal: str, h_goal: str) -> str:
         """Classify (robot_segment, human_target) geometry along the workbench y-axis."""
@@ -417,28 +432,53 @@ class WaypointTaskManager:
             trig_y = float(self.exp_cfg.get("redirect_trigger_y", -0.25))
             if self.r_goal == "P6" and ee_pos[1] >= trig_y:
                 self._redir_triggered = True
+                self.human_phase = "REACH"
+                self._human_dwell_s = 0.0
+                self._retreat_dwell_s = 0.0
                 self.h_goal = str(self.exp_cfg.get("human_redirect", "P3"))
                 human_cue = f"[REDIRECTION TRIGGER y={ee_pos[1]:+.2f}m] " + self.format_human_cue()
 
-        # 2. Automatic human arrival detection at P_h from live/replayed skeleton keypoints
-        h_xyz = self.stations[self.h_goal].xyz
-        human_at_goal = False
-        if obs_pos is not None and obs_pos.size > 0:
-            valid = np.all(np.isfinite(obs_pos), axis=1)
-            if np.any(valid):
-                dists = np.linalg.norm(obs_pos[valid] - h_xyz[None, :], axis=1)
+        # 2. Automatic human REACH -> RETREAT -> next REACH cycle from live/replayed keypoints
+        valid_mask = (
+            np.all(np.isfinite(obs_pos), axis=1)
+            if (obs_pos is not None and obs_pos.size > 0)
+            else np.zeros(0, dtype=bool)
+        )
+        valid_pts = obs_pos[valid_mask] if np.any(valid_mask) else np.zeros((0, 3), dtype=float)
+
+        if self.human_phase == "REACH":
+            h_xyz = self.stations[self.h_goal].xyz
+            human_at_goal = False
+            if valid_pts.shape[0] > 0:
+                dists = np.linalg.norm(valid_pts - h_xyz[None, :], axis=1)
                 if float(np.min(dists)) <= self.human_arr_rad:
                     human_at_goal = True
 
-        if human_at_goal:
-            self._human_dwell_s += dt
-            # Exp 2C intentionally adds a 2.5 s hold on the shared target before withdrawing
-            hold_req = float(self.exp_cfg.get("human_hold_s", 0.0)) if self.experiment_name == "exp2c_intrusion" else 0.0
-            if self._human_dwell_s >= self.human_arr_dwell + hold_req:
+            if human_at_goal:
+                self._human_dwell_s += dt
+                # Exp 2C intentionally adds a 2.5 s hold on the shared target before withdrawing
+                hold_req = float(self.exp_cfg.get("human_hold_s", 0.0)) if self.experiment_name == "exp2c_intrusion" else 0.0
+                if self._human_dwell_s >= self.human_arr_dwell + hold_req:
+                    self._human_dwell_s = 0.0
+                    self._retreat_dwell_s = 0.0
+                    self.human_phase = "RETREAT"
+                    human_cue = self.format_retreat_cue()
+            else:
                 self._human_dwell_s = 0.0
-                human_cue = self._advance_human_target()
         else:
-            self._human_dwell_s = 0.0
+            # RETREAT phase: wait until all tracked keypoints withdraw behind human_retreat_x (x >= threshold)
+            human_retreated = (valid_pts.shape[0] == 0) or (
+                float(np.min(valid_pts[:, 0])) >= self.human_retreat_x
+            )
+            if human_retreated:
+                self._retreat_dwell_s += dt
+                if self._retreat_dwell_s >= self.human_retreat_dwell:
+                    self._retreat_dwell_s = 0.0
+                    self._human_dwell_s = 0.0
+                    self.human_phase = "REACH"
+                    human_cue = self._advance_human_target()
+            else:
+                self._retreat_dwell_s = 0.0
 
         # 3. Robot completion check (requires trajectory finished AND joints settled)
         q_goal = self.stations[self.r_goal].q_rad

@@ -24,6 +24,8 @@ It is organized into three experiments:
 | [config/hri_validation_program.yaml](config/hri_validation_program.yaml) | Station coordinates (`P1`–`P6`), controller overrides, tolerances, and experiment definitions. |
 | [cbf_python/utils/waypoint_task_manager.py](cbf_python/utils/waypoint_task_manager.py) | Stratified/scripted schedule generator, bumpless segment planner, ZED arrival detector, and CSV summary writer. |
 | [cbf_python/utils/hri_data_logger.py](cbf_python/utils/hri_data_logger.py) | `HriTopicPublisher` broadcasting `test_start`, `joint_target`, `joint_command`, `cbf_output`, `human_pos_keypoints`, `controller_status`, and episode/metadata JSON topics. |
+| [cbf_python/utils/operator_display.py](cbf_python/utils/operator_display.py) | Fullscreen operator cue display (`P1`–`P6` marker or black-on-white `RETREAT`) + printable marker generator. |
+| [cbf_python/scripts/generate_station_markers.py](cbf_python/scripts/generate_station_markers.py) | Generates print-ready `P1`–`P6` PNGs (`16 cm x 16 cm`, 300 DPI) and a 6-page A4 PDF. |
 | [cbf_python/experiments/hri_logger_node.py](cbf_python/experiments/hri_logger_node.py) | Standalone ROS 2 logger node subscribing to `/joint_states` and controller telemetry topics to write all CSV files. |
 | [cbf_python/experiments/verify_hri_preflight.py](cbf_python/experiments/verify_hri_preflight.py) | Pre-flight joint-limit, Pinocchio 3D collision check (42 trajectories), and optional read-only ROS 2 topic check. |
 | [cbf_python/experiments/record_blind_human.py](cbf_python/experiments/record_blind_human.py) | Records a non-yielding 6-station human skeleton CSV while the UR10e is parked/off. |
@@ -45,9 +47,16 @@ source <path/to/venv>/bin/activate
 
 ---
 
-## 4. Physical Workbench Setup (`P1`–`P6`)
+## 4. Physical Workbench Setup (`P1`–`P6`) & Fullscreen Operator Cueing
 
-Place 6 clearly numbered visual markers (tape or LEDs) along the Sharework workbench (`table_0` / `rail_0`), facing the operator standing area (`x > 0.65 m`):
+### Printable Station Markers
+Ready-to-print square markers (`P1`–`P6`, `16 cm × 16 cm` at 300 DPI, matching the exact Meshcat colors and numerals) are available in `assets/station_markers/` (`P1.png`–`P6.png` and the combined 6-page `stations_print_A4.pdf`). Regenerate them anytime with:
+
+```bash
+python -m cbf_python.scripts.generate_station_markers
+```
+
+Tape `P1`–`P6` along the Sharework workbench (`table_0` / `rail_0`) facing the operator standing area (`x >= 0.60 m`):
 
 | Station | Zone | World `(x, y, z)` [m] | Robot Joint Target `[deg]` |
 | --- | --- | --- | --- |
@@ -57,6 +66,16 @@ Place 6 clearly numbered visual markers (tape or LEDs) along the Sharework workb
 | **P4** | Center | `(0.22, +0.15, 1.44)` | `[57.41, -107.55, 134.49, -115.16, 86.40, -58.41]` |
 | **P5** | Right (`+y`) | `(0.25, +0.40, 1.44)` | `[38.75, -93.11, 123.50, -119.85, 86.03, -39.76]` |
 | **P6** | Right (`+y`) | `(0.27, +0.60, 1.44)` | `[30.27, -79.39, 108.81, -119.47, 86.00, -31.28]` |
+
+### Fullscreen Operator Cue Monitor & `RETREAT` Phase
+When `run_hri_validation.py` runs (and `DISPLAY` is set), it opens an isolated fullscreen window showing **only** the operator's current cue:
+1. **Reach phase:** Displays the colored square marker image (`1`–`6`) matching the physical marker on the table.
+2. **Retreat phase:** Once the operator dwells within `0.15 m` of the target for `0.30 s` (plus `2.5 s` in `exp2c_intrusion`), the monitor switches to a bold black-on-white **`RETREAT`** screen until all tracked keypoints withdraw behind the workbench (`x >= human_retreat_x_m = 0.60 m` for `human_retreat_dwell_s = 0.30 s`), then immediately cues the next station.
+
+Useful display flags on `run_hri_validation.py`:
+- `--windowed-display`: Show the cue window in a `960×720` window instead of fullscreen.
+- `--no-operator-display`: Disable the operator cue window entirely (e.g. headless SSH tests).
+- Press **`Esc`** or **`q`** inside the cue window to close it manually without stopping the controller.
 
 ---
 
@@ -117,11 +136,15 @@ Leave Terminal 1 running across all experiments. Each time Terminal 2 starts a t
    python -m cbf_python.experiments.record_blind_human --duration 180 --seed 2026
    ```
    Note the printed output path (e.g. `cbf_python/skeleton_vectors/blind_human_<timestamp>.csv`).
-3. **Replay against both controllers (world-frame auto-detected):**
+3. **Replay against all controller modes (world-frame auto-detected):**
    ```bash
    python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller optimal --csv cbf_python/skeleton_vectors/blind_human_<timestamp>.csv --no-viz
+   python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller ssm --csv cbf_python/skeleton_vectors/blind_human_<timestamp>.csv --no-viz
    python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller nominal --csv cbf_python/skeleton_vectors/blind_human_<timestamp>.csv --no-viz
    ```
+   - `--controller optimal`: Full CBF-QP controller (`useCbf=True`).
+   - `--controller ssm`: Standard ISO/TS 15066 Speed and Separation Monitoring velocity scaling without CBF constraints (`useCbf=False`, allowed both offline and on live hardware).
+   - `--controller nominal`: Unfiltered nominal tracking without CBF or SSM (offline only).
    *(If you omit `--csv`, it replays the default `skeleton_vectors/skeleton_vectors_23.csv` using the camera extrinsics in `config/bridges.yaml`.)*
 
 ---
@@ -163,13 +186,17 @@ Run each scenario (5 repeats ≈ 75–100 s):
 
 ### Experiment 3 — Continuous 6-Station Collaboration (`240 s`)
 
-Position the operator monitor so the operator sees **only** the `>>> OPERATOR CUE: REACH TO [Px] <<<` terminal (or a separate SSH/terminal window tailing cues) and **cannot** see the robot's target station.
+Position the operator monitor (`--windowed-display` or default fullscreen) so the operator sees **only** the fullscreen target tile (`1`–`6`) / `RETREAT` cue and **cannot** see the robot's target station.
 
 ```bash
+# Optimal CBF (default)
 python -m cbf_python.experiments.run_hri_validation --exp exp3_stratified_live --duration 240 --seed 2026
+
+# Standard SSM baseline (same seed for direct A/B comparison)
+python -m cbf_python.experiments.run_hri_validation --exp exp3_stratified_live --controller ssm --duration 240 --seed 2026
 ```
 
-- Every time the operator's hand dwells within `0.15 m` of the cued station for `0.30 s`, a new station cue is printed immediately.
+- Every time the operator's hand dwells within `0.15 m` of the cued station for `0.30 s`, the screen turns to **`RETREAT`**; once the operator steps back (`x >= 0.60 m` for `0.30 s`), the next station marker appears immediately.
 - If you compare multiple parameter sets, keep `--seed 2026` identical across runs.
 
 ---

@@ -4,7 +4,7 @@ Build GPR Training Dataset from Optuna Grid Optimization Studies.
 Applies a configurable Lexicographical selection policy to multi-objective
 Pareto fronts to select the optimal hyperparameter vector for each (h, v_rel) cell:
   1. Safety Gate: Adaptive quantile filter q(h) = clip(q0 + beta * h, q_min, q_max)
-  2. Smoothness Gate: Cartesian TV error cutoff
+  2. Smoothness Gate: Normalized physical joint jerk (or legacy Cartesian TV error) cutoff
   3. Performance Pool: Extracts top-tier fast candidates
   4. Infeasibility Decider: Picks the candidate with minimum solver fallbacks
 """
@@ -24,7 +24,7 @@ from cbf_python.utils.config_loader import load_yaml, resolve_path
 
 
 def parse_study_coords(study_name: str) -> Optional[Tuple[float, float]]:
-    """Extract (h, v) floats from study name like 'gpr_slice_h_m0.025_v_p0.40'."""
+    """Extract (h, v) floats from study name like 'gpr_slice_capsule_h_m0.025_v_p0.40'."""
     pattern = r"h_([mp][0-9\.]+)_v_([mp][0-9\.]+)"
     match = re.search(pattern, study_name)
     if not match:
@@ -37,6 +37,14 @@ def parse_study_coords(study_name: str) -> Optional[Tuple[float, float]]:
     h_val = token_to_float(match.group(1))
     v_val = token_to_float(match.group(2))
     return round(h_val, 4), round(v_val, 3)
+
+
+def _get_first_valid(row: pd.Series, *keys: str, default: float = np.nan) -> float:
+    """Return the first non-null float value among candidate columns in a Series."""
+    for key in keys:
+        if key in row and pd.notna(row[key]):
+            return float(row[key])
+    return default
 
 
 def select_lexicographic_trial(
@@ -61,11 +69,21 @@ def select_lexicographic_trial(
 
     safe_col = "values_safety_index_min" if "values_safety_index_min" in df.columns else "values_safety_penalty"
     is_safety_index = (safe_col == "values_safety_index_min")
+    smooth_col = "values_normalized_jerk" if "values_normalized_jerk" in df.columns else "values_tv_cart"
+    is_normalized_jerk = (smooth_col == "values_normalized_jerk")
     infeas_col = (
         "user_attrs_unfeasible_count"
         if "user_attrs_unfeasible_count" in df.columns
         else "values_unfeasible_count"
     )
+
+    # Filter out timeout / divergence fallback penalty trials so they do not corrupt quantiles
+    valid_mask = df["values_performance"] > -9.9
+    if is_safety_index:
+        valid_mask &= df[safe_col] > -9.9
+    valid_mask &= df[smooth_col] < 900.0
+    if valid_mask.any():
+        df = df[valid_mask].copy()
 
     if hard_switching:
         hard_cfg = lex_cfg.get("hard_regime", {})
@@ -77,7 +95,10 @@ def select_lexicographic_trial(
             prox_cfg = hard_cfg.get("proximity", {})
             safe_q = float(prox_cfg.get("safety_quantile", 0.15))
             smooth_q = float(prox_cfg.get("smoothness_quantile", 0.60))
-            max_tv = float(prox_cfg.get("max_tv_cart", 25.0))
+            if is_normalized_jerk:
+                max_smooth = float(prox_cfg.get("max_normalized_jerk", 2.5))
+            else:
+                max_smooth = float(prox_cfg.get("max_tv_cart", 25.0))
             perf_ratio = float(prox_cfg.get("performance_top_ratio", 0.75))
 
             # Tier 1: Safety Gate (strict)
@@ -91,8 +112,8 @@ def select_lexicographic_trial(
                 c1 = df.copy()
 
             # Tier 2: Smoothness Gate (strict jerk limit)
-            tv_cutoff = min(max_tv, float(c1["values_tv_cart"].quantile(smooth_q)))
-            c2 = c1[c1["values_tv_cart"] <= tv_cutoff].copy()
+            smooth_cutoff = min(max_smooth, float(c1[smooth_col].quantile(smooth_q)))
+            c2 = c1[c1[smooth_col] <= smooth_cutoff].copy()
             if c2.empty:
                 c2 = c1.copy()
 
@@ -106,7 +127,7 @@ def select_lexicographic_trial(
 
             # Tier 4: Infeasibility Decider & Tie-Breaker
             best_row = c3.sort_values(
-                by=[infeas_col, "values_performance", "values_tv_cart"],
+                by=[infeas_col, "values_performance", smooth_col],
                 ascending=[True, False, True],
             ).iloc[0]
             return best_row
@@ -129,8 +150,8 @@ def select_lexicographic_trial(
                 c1 = df.copy()
 
             # Tier 2: Smoothness Gate (pick smoothest motions among fast candidates)
-            tv_cutoff = float(c1["values_tv_cart"].quantile(smooth_q))
-            c2 = c1[c1["values_tv_cart"] <= tv_cutoff].copy()
+            smooth_cutoff = float(c1[smooth_col].quantile(smooth_q))
+            c2 = c1[c1[smooth_col] <= smooth_cutoff].copy()
             if c2.empty:
                 c2 = c1.copy()
 
@@ -146,7 +167,7 @@ def select_lexicographic_trial(
 
             # Tier 4: Infeasibility Decider & Tie-Breaker
             best_row = c3.sort_values(
-                by=[infeas_col, "values_performance", "values_tv_cart"],
+                by=[infeas_col, "values_performance", smooth_col],
                 ascending=[True, False, True],
             ).iloc[0]
             return best_row
@@ -177,16 +198,20 @@ def select_lexicographic_trial(
             c1 = df.copy()
 
         # 2. Smooth Adaptive Smoothness Gate: tolerates more vibration as h increases
-        base_max_tv = float(smooth_cfg.get("base_max_tv", smooth_cfg.get("max_tv_cart", 25.0)))
-        tv_slope = float(smooth_cfg.get("tv_slope", 25.0))
-        max_tv_h = base_max_tv + tv_slope * max(0.0, h_target)
+        if is_normalized_jerk:
+            base_max_smooth = float(smooth_cfg.get("base_max_normalized_jerk", 2.0))
+            smooth_slope = float(smooth_cfg.get("normalized_jerk_slope", 2.5))
+        else:
+            base_max_smooth = float(smooth_cfg.get("base_max_tv", smooth_cfg.get("max_tv_cart", 25.0)))
+            smooth_slope = float(smooth_cfg.get("tv_slope", 25.0))
+        max_smooth_h = base_max_smooth + smooth_slope * max(0.0, h_target)
 
         base_q = float(smooth_cfg.get("base_quantile", smooth_cfg.get("quantile", 0.60)))
         q_slope = float(smooth_cfg.get("quantile_slope", 0.40))
-        tv_q_h = float(np.clip(base_q + q_slope * max(0.0, h_target), 0.50, 0.98))
+        smooth_q_h = float(np.clip(base_q + q_slope * max(0.0, h_target), 0.50, 0.98))
 
-        tv_cutoff = min(max_tv_h, float(c1["values_tv_cart"].quantile(tv_q_h)))
-        c2 = c1[c1["values_tv_cart"] <= tv_cutoff].copy()
+        smooth_cutoff = min(max_smooth_h, float(c1[smooth_col].quantile(smooth_q_h)))
+        c2 = c1[c1[smooth_col] <= smooth_cutoff].copy()
         if c2.empty:
             c2 = c1.copy()
 
@@ -205,7 +230,7 @@ def select_lexicographic_trial(
 
         # 4. Infeasibility Decider & Tie-Breaker
         best_row = c3.sort_values(
-            by=[infeas_col, "values_performance", "values_tv_cart"],
+            by=[infeas_col, "values_performance", smooth_col],
             ascending=[True, False, True],
         ).iloc[0]
         return best_row
@@ -247,11 +272,11 @@ def filter_grid_studies(
     }
 
 
-def main(config_file: str = "dataset_builder.yaml") -> None:
+def main(config_file: str = "dataset_builder.yaml", argv: Optional[List[str]] = None) -> None:
     parser = argparse.ArgumentParser(description="Build GPR Dataset via Lexicographic Selection")
     parser.add_argument("--config", type=str, default=config_file, help="Configuration YAML file")
     parser.add_argument("--output", type=str, default=None, help="Optional output CSV path override")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     cfg = load_yaml(args.config)
     db_cfg = cfg.get("database", {})
@@ -269,7 +294,7 @@ def main(config_file: str = "dataset_builder.yaml") -> None:
     else:
         storage_url = db_cfg.get("url", "")
 
-    prefix = db_cfg.get("study_prefix", "gpr_slice")
+    prefix = db_cfg.get("study_prefix", "gpr_slice_capsule")
     print(f"Connecting to database: {storage_url}")
 
     # Query studies
@@ -314,6 +339,15 @@ def main(config_file: str = "dataset_builder.yaml") -> None:
 
             best = select_lexicographic_trial(df_success, h_target=h_t, lex_cfg=lex_cfg)
 
+            delta_val = _get_first_valid(best, "params_delta_deg", "user_attrs_delta_deg", default=np.nan)
+            norm_jerk_val = _get_first_valid(
+                best, "values_normalized_jerk", "user_attrs_normalized_jerk", default=np.nan
+            )
+            tv_cart_val = _get_first_valid(best, "values_tv_cart", "user_attrs_tv_cart", default=np.nan)
+            unfeas_val = int(
+                _get_first_valid(best, "user_attrs_unfeasible_count", "values_unfeasible_count", default=0.0)
+            )
+
             row_data: Dict[str, Any] = {
                 "study_name": s_name,
                 "h_target": h_t,
@@ -323,12 +357,20 @@ def main(config_file: str = "dataset_builder.yaml") -> None:
                 "lambda_acc": float(best["params_lambda_acc"]),
                 "lambda_scaling": float(best["params_lambda_scaling"]),
                 "gamma": float(best["params_gamma"]),
-                "delta_deg": float(best["params_delta_deg"]),
+                "delta_deg": delta_val,
                 "metric_performance": float(best["values_performance"]),
-                "metric_safety_index_min": float(best.get("values_safety_index_min", best.get("values_safety_penalty", 0.0))),
-                "metric_tv_cart": float(best["values_tv_cart"]),
-                "metric_unfeasible_count": int(best.get("user_attrs_unfeasible_count", best.get("values_unfeasible_count", 0))),
+                "metric_safety_index_min": _get_first_valid(
+                    best, "values_safety_index_min", "values_safety_penalty", default=0.0
+                ),
+                "metric_normalized_jerk": norm_jerk_val,
+                "metric_tv_cart": tv_cart_val,
+                "metric_unfeasible_count": unfeas_val,
             }
+
+            if "user_attrs_safety_penetration_m" in best and pd.notna(best["user_attrs_safety_penetration_m"]):
+                row_data["metric_safety_penetration_m"] = float(best["user_attrs_safety_penetration_m"])
+            if "user_attrs_recovering_count" in best and pd.notna(best["user_attrs_recovering_count"]):
+                row_data["metric_recovering_count"] = int(best["user_attrs_recovering_count"])
 
             if log_transform:
                 row_data["log_lambda_pos"] = float(np.log10(best["params_lambda_pos"]))
@@ -352,11 +394,23 @@ def main(config_file: str = "dataset_builder.yaml") -> None:
     out_df.to_csv(out_path, index=False)
 
     print(f"\nSuccessfully built GPR dataset with {len(out_df)} rows saved to: {out_path}")
-    cols_to_show = ["lambda_pos", "lambda_scaling", "gamma", "metric_performance", "metric_safety_index_min", "metric_tv_cart", "metric_unfeasible_count"]
+    smooth_summary_col = (
+        "metric_normalized_jerk"
+        if out_df["metric_normalized_jerk"].notna().any()
+        else "metric_tv_cart"
+    )
+    cols_to_show = [
+        "lambda_pos",
+        "lambda_scaling",
+        "gamma",
+        "metric_performance",
+        "metric_safety_index_min",
+        smooth_summary_col,
+        "metric_unfeasible_count",
+    ]
     cols_to_show = [c for c in cols_to_show if c in out_df.columns]
     print(out_df[cols_to_show].describe().to_string())
 
 
 if __name__ == "__main__":
     main()
-

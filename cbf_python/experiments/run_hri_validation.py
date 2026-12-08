@@ -20,16 +20,22 @@ Supported experiments (`--exp`):
 
 How it works
 ------------
-1. Loads `config/hri_validation_program.yaml`, `controller_defaults.yaml`, and
-   `bridges.yaml`, then instantiates `BCFOptimalController` (with capsule CBFs
-   and Optuna-tuned weights from `params_csv/best_trials_capsule_no_tube.csv`
-   by default, overridable via `--params-file`, `--rank`, or `--trial-number`).
+1. Loads `config/hri_validation_program.yaml` and `bridges.yaml`, then instantiates
+   `BCFOptimalController` (with capsule CBFs and Optuna-tuned weights from
+   `params_csv/best_trials_capsule_no_tube.csv` by default, overridable via
+   `--params-file`, `--rank`, or `--trial-number`).
 2. Blocks `--controller nominal` (CBF OFF) whenever `use_bridge=True` as a hard
    safety interlock against running unfiltered trajectories on hardware.
 3. Connects either `JointStateCommandBridge` (live ROS 2 UR10e + ZED/RealSense)
    or `FakeCommandBridge` (auto-detecting `is_world_frame` CSVs vs. camera-frame
    CSVs needing `T_wc`), then safely homes the robot to `HOME`.
-4. Runs the 500 Hz control loop:
+4. Supports three `--controller` modes:
+   - `optimal`: Full `BCFOptimalController` with CBF-QP constraints (`useCbf=True`).
+   - `ssm`: Standard ISO/TS 15066 Speed & Separation Monitoring velocity scaling
+     without CBF constraints (`useCbf=False` with real `obs_pos` fed into
+     `compute_velocity_scaling_for_human_proximity()`). Allowed both offline and live.
+   - `nominal`: Unfiltered baseline (`useCbf=False`, empty obstacles, offline only).
+5. Runs the 500 Hz control loop:
    - Evaluates the active `SegmentedJointTrap` nominal law and solves the CBF-QP.
    - Sends `out["q"]` to the robot/sim bridge and checks static cell envelope
      guardrails (`z >= 1.15 m`, `|y| <= 0.90 m`).
@@ -49,16 +55,17 @@ Start `hri_logger_node` in Terminal 1, then run experiments in Terminal 2:
     source /opt/ros/<ros_distro>/setup.bash
     source <path/to/venv>/bin/activate
 
-    # Offline blind-human replay (Experiment 1)
+    # Offline blind-human replay (Experiment 1: Optimal CBF vs SSM vs Nominal)
     python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller optimal
+    python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller ssm
     python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller nominal
 
     # Offline dry-run of any live experiment (--sim)
     python -m cbf_python.experiments.run_hri_validation --exp exp3_stratified_live --sim --duration 30
 
-    # Live Sharework cell execution (Experiments 2A-2D & 3)
+    # Live Sharework cell execution (Experiments 2A-2D & 3: optimal or ssm)
     python -m cbf_python.experiments.run_hri_validation --exp exp2a_disjoint
-    python -m cbf_python.experiments.run_hri_validation --exp exp3_stratified_live --duration 240 --seed 2026
+    python -m cbf_python.experiments.run_hri_validation --exp exp3_stratified_live --controller ssm --duration 240 --seed 2026
 """
 
 from __future__ import annotations
@@ -91,6 +98,7 @@ from cbf_python.utils.config_loader import (
     resolve_path,
 )
 from cbf_python.utils.hri_data_logger import STATUS_ENCODING, HriTopicPublisher
+from cbf_python.utils.operator_display import OperatorCueDisplay
 from cbf_python.utils.simulation_helpers import HOME, UR10E_JOINTS, bring_robot_home, compute_ee_pose
 from cbf_python.utils.visualizer import VisualizationDaemon
 from cbf_python.utils.waypoint_task_manager import WaypointTaskManager, load_stations
@@ -156,8 +164,8 @@ def main() -> None:
     parser.add_argument(
         "--controller",
         default="optimal",
-        choices=["optimal", "nominal"],
-        help="Controller mode ('nominal' only allowed offline).",
+        choices=["optimal", "ssm", "nominal"],
+        help="Controller mode: 'optimal' (CBF-QP), 'ssm' (ISO/TS 15066 velocity scaling only), or 'nominal' (unfiltered, offline only).",
     )
     parser.add_argument("--config", default="hri_validation_program.yaml", help="YAML config filename in config/.")
     parser.add_argument("--csv", default=None, help="Optional skeleton CSV override for FakeCommandBridge.")
@@ -188,29 +196,38 @@ def main() -> None:
         action="store_true",
         help="Disable publishing telemetry topics for hri_logger_node.",
     )
+    parser.add_argument(
+        "--no-operator-display",
+        action="store_true",
+        help="Disable the fullscreen operator cue monitor.",
+    )
+    parser.add_argument(
+        "--windowed-display",
+        action="store_true",
+        help="Show the operator cue monitor in a standard window instead of fullscreen.",
+    )
     args = parser.parse_args()
 
-    # Load experiment program, bridge extrinsics, and baseline controller defaults
+    # Load experiment program and bridge extrinsics
     prog_cfg = load_yaml(args.config)
     bridge_config = load_yaml("bridges.yaml")
-    base_defaults = load_yaml("controller_defaults.yaml")
     stations = load_stations(prog_cfg)
 
     exp_cfg = dict(prog_cfg["experiments"][args.exp])
     tm_cfg = dict(prog_cfg.get("task_manager", {}))
-    ctrl_over = dict(prog_cfg.get("controller", {}))
+    ctrl_cfg = dict(prog_cfg.get("controller", {}))
     log_cfg = dict(prog_cfg.get("logging", {}))
 
     # Apply optional CLI overrides for parameter CSV file, rank, or trial number
     if args.params_file is not None:
-        ctrl_over["params_filename"] = args.params_file
-        ctrl_over["load_from_csv"] = True
+        ctrl_cfg["params_filename"] = args.params_file
+        ctrl_cfg["load_from_csv"] = True
     if args.trial_number is not None:
-        ctrl_over["trial_number"] = args.trial_number
-        ctrl_over.pop("rank", None)
+        ctrl_cfg["trial_number"] = args.trial_number
+        ctrl_cfg.pop("rank", None)
     elif args.rank is not None:
-        ctrl_over["rank"] = args.rank
-        ctrl_over.pop("trial_number", None)
+        ctrl_cfg["rank"] = args.rank
+        ctrl_cfg.pop("trial_number", None)
 
     # Hard safety interlock: never allow CBF-OFF (--controller nominal) on physical hardware
     use_bridge = bool(exp_cfg.get("use_bridge", False)) and (not args.sim)
@@ -225,16 +242,15 @@ def main() -> None:
     model = mw.model
     data = model.createData()
 
-    # --- 2. Configure BCFOptimalController (base defaults -> YAML overrides -> best Optuna CSV) ---
+    # --- 2. Configure BCFOptimalController (common YAML section -> best Optuna CSV) ---
     cfg = ControllerConfig()
-    populate_controller_config(cfg, base_defaults)
-    populate_controller_config(cfg, ctrl_over)
-    csv_meta = populate_controller_from_params_config(cfg, ctrl_over, verbose=True)
+    populate_controller_config(cfg, ctrl_cfg)
+    csv_meta = populate_controller_from_params_config(cfg, ctrl_cfg, verbose=True)
 
     delta_deg = float(
         csv_meta.get("delta_deg")
         if (csv_meta and csv_meta.get("delta_deg") is not None)
-        else ctrl_over.get("delta_deg", base_defaults.get("delta_deg", 4.5))
+        else ctrl_cfg.get("delta_deg", 4.5)
     )
     # Per-joint soft tube half-widths: tighter on shoulder joints, wider on wrist joints
     cfg.delta_q_max[0:2] = np.deg2rad(np.array([1.0, 1.0]) * delta_deg)
@@ -245,8 +261,8 @@ def main() -> None:
     ctrl = BCFOptimalController(model_wrapper=mw, cfg=cfg, useCbf=use_cbf, keypoint_to_log=-1)
 
     # Create task manager handling station scheduling, arrival detection, and episode KPIs
-    dq_scale = float(ctrl_over.get("dq_scale", 0.25))
-    ddq_scale = float(ctrl_over.get("ddq_scale", 0.125))
+    dq_scale = float(ctrl_cfg.get("dq_scale", 0.25))
+    ddq_scale = float(ctrl_cfg.get("ddq_scale", 0.125))
     task_mgr = WaypointTaskManager(
         experiment_name=args.exp,
         stations=stations,
@@ -319,15 +335,15 @@ def main() -> None:
         "seed": args.seed if args.seed is not None else exp_cfg.get("seed", 2026),
         "timestamp": stamp,
         "config_file": args.config,
-        "params_filename": csv_meta.get("source_file") if csv_meta else ctrl_over.get("params_filename"),
-        "rank": csv_meta.get("rank") if csv_meta else ctrl_over.get("rank"),
-        "trial_number": csv_meta.get("trial_number") if csv_meta else ctrl_over.get("trial_number"),
+        "params_filename": csv_meta.get("source_file") if csv_meta else ctrl_cfg.get("params_filename"),
+        "rank": csv_meta.get("rank") if csv_meta else ctrl_cfg.get("rank"),
+        "trial_number": csv_meta.get("trial_number") if csv_meta else ctrl_cfg.get("trial_number"),
         "n_human_keypoints": n_human_keypoints,
         "publish_ros_topics": publish_ros_topics,
         "status_encoding": {k: int(v) for k, v in STATUS_ENCODING.items()},
     }
 
-    # --- 5. Optional Meshcat 3D Viewer ---
+    # --- 5. Optional Meshcat 3D Viewer & Fullscreen Operator Cue Display ---
     viz_daemon: Optional[VisualizationDaemon] = None
     if not args.no_viz:
         viz = MeshcatVisualizer(mw.model, mw.collision_model, mw.visual_model)
@@ -336,12 +352,19 @@ def main() -> None:
         viz_daemon = VisualizationDaemon(viz=viz, refresh_hz=60.0)
         viz_daemon.publish_stations(stations)
 
+    op_display = OperatorCueDisplay(
+        station_names=sorted(stations.keys()),
+        enabled=(not args.no_operator_display),
+        fullscreen=(not args.windowed_display),
+    )
+
     # --- 6. Move Robot Safely to HOME and Initialize First Segment ---
     bring_robot_home(cfg, q_start, HOME, bridge, ctrl)
     ctrl.reset_state(HOME)
     q = HOME.copy()
 
     planner, _, init_cue = task_mgr.initialize_first_segment(q)
+    op_display.set_cue(task_mgr.current_display_cue())
     ctrl.trajectory_time = 0.0
     ctrl.Dtrajectory_time = 1.0
 
@@ -374,7 +397,7 @@ def main() -> None:
             obs_pos, obs_vel, obs_acc = bridge.getObstacles(elapsed=t)
             nom_q, nom_dq, nom_ddq = planner.getMotionLaw(ctrl.trajectory_time)
 
-            # 7b. Solve CBF-QP (or run unfiltered nominal baseline offline)
+            # 7b. Solve CBF-QP (optimal), ISO/TS 15066 velocity scaling (ssm), or unfiltered nominal baseline
             if args.controller == "nominal":
                 ctrl.set_ref_scaling(1.0)
                 empty = np.zeros((0, 3), dtype=float)
@@ -389,6 +412,31 @@ def main() -> None:
                 d_true, h_true = _compute_true_clearance(
                     out["q"], model, data, ctrl.frames_ids, obs_pos, c_eff_margin
                 )
+            elif args.controller == "ssm":
+                # Filter out non-finite keypoints so velocity_scaling never computes NaN distances
+                if obs_pos is not None and obs_pos.size > 0:
+                    valid_mask = np.all(np.isfinite(obs_pos), axis=1)
+                    obs_p_ssm = obs_pos[valid_mask]
+                    obs_v_ssm = obs_vel[valid_mask]
+                    obs_a_ssm = obs_acc[valid_mask]
+                else:
+                    obs_p_ssm = np.zeros((0, 3), dtype=float)
+                    obs_v_ssm = obs_p_ssm
+                    obs_a_ssm = obs_p_ssm
+                out = ctrl.step(
+                    obs_pos=obs_p_ssm,
+                    obs_vel=obs_v_ssm,
+                    obs_acc=obs_a_ssm,
+                    nominal_q=nom_q,
+                    nominal_Dq=nom_dq,
+                    nominal_DDq=nom_ddq,
+                )
+                d_true = float(out["d_min"])
+                h_true = float(out["h_min"])
+                if not math.isfinite(h_true) or abs(h_true) > 90.0:
+                    d_true, h_true = _compute_true_clearance(
+                        out["q"], model, data, ctrl.frames_ids, obs_pos, c_eff_margin
+                    )
             else:
                 out = ctrl.step(
                     obs_pos=obs_pos,
@@ -452,6 +500,7 @@ def main() -> None:
 
             if human_cue:
                 print(human_cue)
+                op_display.set_cue(task_mgr.current_display_cue())
 
             if switched:
                 pub.publish_episode(ep_row)
@@ -491,6 +540,7 @@ def main() -> None:
         partial_row = task_mgr.flush_partial_episode()
         pub.publish_episode(partial_row)
         pub.close()
+        op_display.close()
         if bridge is not None:
             bridge.shutdown()
         if ros_inited_here and rclpy.ok():

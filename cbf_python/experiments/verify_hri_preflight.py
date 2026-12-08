@@ -213,15 +213,14 @@ def main() -> None:
 
     # Load experiment stations and kinematic limits from YAML
     prog_cfg = load_yaml(args.config)
-    defaults = load_yaml("controller_defaults.yaml")
     stations = load_stations(prog_cfg)
 
     # Apply the exact same velocity/acceleration scaling used by run_hri_validation.py
-    ctrl_over = prog_cfg.get("controller", {})
-    dq_scale = float(ctrl_over.get("dq_scale", 0.25))
-    ddq_scale = float(ctrl_over.get("ddq_scale", 0.125))
-    dq_max = np.asarray(defaults["Dq_max"], dtype=np.float64) * dq_scale
-    ddq_max = np.asarray(defaults["DDq_max"], dtype=np.float64) * ddq_scale
+    ctrl_cfg = prog_cfg.get("controller", {})
+    dq_scale = float(ctrl_cfg.get("dq_scale", 0.25))
+    ddq_scale = float(ctrl_cfg.get("ddq_scale", 0.125))
+    dq_max = np.asarray(ctrl_cfg["Dq_max"], dtype=np.float64) * dq_scale
+    ddq_max = np.asarray(ctrl_cfg["DDq_max"], dtype=np.float64) * ddq_scale
 
     # Build Sharework Pinocchio model and collision data
     mw = loadSharework(UR10E_JOINTS)

@@ -6,7 +6,7 @@ database:
   use_sqlite: false
   sqlite_path: "optuna_gpr_grid.db"
   url: "postgresql+psycopg2://optuna:optuna_pw@192.169.1.16:5432/optuna_db"
-  study_prefix: "gpr_slice"
+  study_prefix: "gpr_slice_capsule"
 
 # Grid density selection (enables comparative studies in the paper)
 grid_selection:
@@ -36,7 +36,8 @@ lexicographic:
     proximity:  # For h < h_crit: Safety -> Smoothness -> Performance -> Infeasibility
       safety_quantile: 0.15           # Top 15% safest trials (closest to theoretical clearance limit)
       smoothness_quantile: 0.60       # Top 60% smoothest trials among safe candidates (rejects 40% most jerky)
-      max_tv_cart: 25.0               # Absolute Cartesian error TV ceiling [mm] (ISO 9283 vibration limit)
+      max_normalized_jerk: 2.5        # Absolute normalized joint jerk ceiling [dimensionless]
+      max_tv_cart: 25.0               # Legacy Cartesian error TV ceiling [mm] (used for older studies)
       performance_top_ratio: 0.75     # Willing to sacrifice tracking speed down to 75% of peak for safety
 
     nominal:    # For h >= h_crit: Performance -> Smoothness -> Safety -> Infeasibility
@@ -62,8 +63,10 @@ lexicographic:
     # Formula: TV_max(h) = base_max_tv + tv_slope * max(0, h)
     #          q_tv(h)   = clip(base_quantile + quantile_slope * max(0, h), 0.50, 0.98)
     smoothness:
-      base_max_tv: 20.0       # Base Cartesian TV cut-off at h = 0 [mm]
-      tv_slope: 25.0          # TV tolerance expansion slope [mm/m] (reaches 40 mm at h = 0.80 m)
+      base_max_normalized_jerk: 2.0  # Base normalized jerk cut-off at h = 0 [dimensionless]
+      normalized_jerk_slope: 2.5     # Normalized jerk expansion slope [1/m]
+      base_max_tv: 20.0       # Legacy base Cartesian TV cut-off at h = 0 [mm]
+      tv_slope: 25.0          # Legacy TV tolerance expansion slope [mm/m]
       base_quantile: 0.60     # Base smoothness quantile at h = 0 (top 60% smoothest)
       quantile_slope: 0.40    # Quantile expansion slope (relaxes to ~92% at h = 0.80 m)
 
