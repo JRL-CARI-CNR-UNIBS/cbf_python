@@ -6,18 +6,18 @@ database:
   use_sqlite: false
   sqlite_path: "optuna_gpr_grid.db"
   url: "postgresql+psycopg2://optuna:optuna_pw@192.169.1.16:5432/optuna_db"
-  study_prefix: "gpr_slice_capsule"
+  study_prefix: "gpr_slice_vrel"
 
 # Grid density selection (enables comparative studies in the paper)
 grid_selection:
   # Mode: 'all' (full oversampled grid), 'coarse' (subsampled), 'medium', or 'custom'
   mode: "all"
   subsample_h_step: 1       # Stride along margin h (1 = full density, 2 = half density)
-  subsample_v_step: 1       # Stride along relative velocity v_rel
-  min_h: -0.05              # Grid lower bound on margin h [m]
-  max_h: 0.80               # Grid upper bound on margin h [m]
-  min_v: -0.4               # Grid lower bound on closing velocity [m/s]
-  max_v: 1.5                # Grid upper bound on closing velocity [m/s]
+  subsample_v_rel_step: 1   # Stride along relative velocity v_rel = v_r - v_h
+  min_h: -0.04              # Grid lower bound on margin h [m]
+  max_h: 0.65               # Grid upper bound on margin h [m]
+  min_v_rel: -1.5           # Grid lower bound on relative velocity v_rel [m/s] (< 0 closing)
+  max_v_rel: 0.4            # Grid upper bound on relative velocity v_rel [m/s] (> 0 separating)
 
 # ==============================================================================
 # Lexicographical Multi-Objective Selection Parameters
@@ -27,7 +27,7 @@ lexicographic:
   #   true  = Hard regime switching at h_crit (distinct Human Safety vs Industrial Productivity modes)
   #   false = Smooth continuous adaptive relaxation (continuous GPR regression surface)
   hard_switching: true
-  h_crit: 0.20              # Threshold [m] separating proximity (hazard) regime from nominal (safe) regime
+  h_crit: 0.22              # Threshold [m] separating proximity (hazard) regime from nominal (safe) regime
 
   # ----------------------------------------------------------------------------
   # Configuration for Hard Switching Mode (when hard_switching: true)

@@ -49,11 +49,11 @@ class ControllerConfig:
     Tc: float = 2e-3                          # Control loop period [s] (e.g. 500 Hz -> 0.002 s)
     C: float = 0.25                           # Safety separation margin [m] (lumped threshold)
     C_0: float = 0.10                         # Static perception uncertainty threshold [m]
-    beta: float = 3.291                       # Gaussian confidence scaling factor (99.9% confidence)
+    beta: float = 2.326                       # Gaussian confidence scaling factor (99% one-sided confidence)
     T_f_bar: float = 0.3                      # Conservative upper bound on robot stopping duration [s]
     sigma_p: float = 0.015                    # Position measurement standard deviation [m]
-    sigma_v: float = 0.072                    # Velocity estimation standard deviation [m/s]
-    sigma_a: float = 0.196                    # Acceleration estimation standard deviation [m/s^2]
+    sigma_v: float = 0.045                    # Velocity estimation standard deviation [m/s]
+    sigma_a: float = 0.20                     # Acceleration estimation standard deviation [m/s^2]
     Tr: float = 0.15                          # System reaction latency [s] (sensing + communication delay)
     a_s: float = 2.5                          # Manipulator maximum braking deceleration capability [m/s^2]
     gamma: float = 5.0                        # Control Barrier Function class-K linear responsiveness gain [1/s]
@@ -76,7 +76,7 @@ class ControllerConfig:
     DDtrajectory_time_max: float = 1.0       # Maximum admissible scaling acceleration ddot{xi}_max [s^-2]
 
     # Soft-tube slack configuration
-    use_soft_tube: bool = True               # Enable slack variable relaxation on trajectory tube
+    use_soft_tube: bool = False              # Enable slack variable relaxation on trajectory tube
     lambda_tube: float = 1.0e5               # Quadratic penalty weight on path tube slack violations
 
     delta_unfeasible: np.ndarray = field(
@@ -424,7 +424,7 @@ class BCFOptimalController:
             self.c[row:].fill(-1.0)
 
         # Allow derived classes to modulate parameters dynamically
-        self.update_parameters(h_min, d_min, vr_min)
+        self.update_parameters(h_min, d_min, vr_min - vh_min)
 
         # Construct composite Hessian matrix and linear gradient vector
         P = (
@@ -565,6 +565,6 @@ class BCFOptimalController:
         Parameters:
             h: Minimum barrier certificate margin across all monitored pairs [m]
             d: Minimum physical distance to closest obstacle [m]
-            v_rel: Projected relative approach velocity of the critical pair [m/s]
+            v_rel: Projected relative velocity (v_r - v_h) along the line of sight [m/s] (< 0 approaching, > 0 separating)
         """
         pass

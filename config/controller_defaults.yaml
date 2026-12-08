@@ -2,11 +2,12 @@
 Tc: 0.002
 C: 0.25
 C_0: 0.10
-beta: 3.291
+use_soft_tube: false
+beta: 2.326
 T_f_bar: 0.3
 sigma_p: 0.015
-sigma_v: 0.072
-sigma_a: 0.196
+sigma_v: 0.045
+sigma_a: 0.20
 Tr: 0.15
 a_s: 2.5
 gamma: 5.949803744662194

@@ -24,8 +24,8 @@ from cbf_python.utils.config_loader import load_yaml, resolve_path
 
 
 def parse_study_coords(study_name: str) -> Optional[Tuple[float, float]]:
-    """Extract (h, v) floats from study name like 'gpr_slice_capsule_h_m0.025_v_p0.40'."""
-    pattern = r"h_([mp][0-9\.]+)_v_([mp][0-9\.]+)"
+    """Extract (h, v_rel) floats from study name like 'gpr_slice_vrel_h_m0.040_vrel_m0.50'."""
+    pattern = r"h_([mp][0-9\.]+)_v(?:rel)?_([mp][0-9\.]+)"
     match = re.search(pattern, study_name)
     if not match:
         return None
@@ -243,10 +243,10 @@ def filter_grid_studies(
     """Filter or downsample studies based on grid density parameters."""
     min_h = float(grid_cfg.get("min_h", -10.0))
     max_h = float(grid_cfg.get("max_h", 10.0))
-    min_v = float(grid_cfg.get("min_v", -10.0))
-    max_v = float(grid_cfg.get("max_v", 10.0))
+    min_v = float(grid_cfg.get("min_v_rel", grid_cfg.get("min_v", -10.0)))
+    max_v = float(grid_cfg.get("max_v_rel", grid_cfg.get("max_v", 10.0)))
     step_h = int(grid_cfg.get("subsample_h_step", 1))
-    step_v = int(grid_cfg.get("subsample_v_step", 1))
+    step_v = int(grid_cfg.get("subsample_v_rel_step", grid_cfg.get("subsample_v_step", 1)))
 
     # Bounding box filter
     in_box = {
@@ -276,12 +276,23 @@ def main(config_file: str = "dataset_builder.yaml", argv: Optional[List[str]] = 
     parser = argparse.ArgumentParser(description="Build GPR Dataset via Lexicographic Selection")
     parser.add_argument("--config", type=str, default=config_file, help="Configuration YAML file")
     parser.add_argument("--output", type=str, default=None, help="Optional output CSV path override")
+    parser.add_argument(
+        "--mode",
+        type=str,
+        choices=["config", "hard", "smooth"],
+        default="config",
+        help="Override lexicographic switching mode ('hard' or 'smooth') or use YAML ('config')",
+    )
     args = parser.parse_args(argv)
 
     cfg = load_yaml(args.config)
     db_cfg = cfg.get("database", {})
     grid_cfg = cfg.get("grid_selection", {})
-    lex_cfg = cfg.get("lexicographic", {})
+    lex_cfg = dict(cfg.get("lexicographic", {}))
+    if args.mode == "hard":
+        lex_cfg["hard_switching"] = True
+    elif args.mode == "smooth":
+        lex_cfg["hard_switching"] = False
     out_cfg = cfg.get("output", {})
 
     output_csv = args.output or out_cfg.get("output_csv", "gpr_training_dataset.csv")
@@ -294,7 +305,7 @@ def main(config_file: str = "dataset_builder.yaml", argv: Optional[List[str]] = 
     else:
         storage_url = db_cfg.get("url", "")
 
-    prefix = db_cfg.get("study_prefix", "gpr_slice_capsule")
+    prefix = db_cfg.get("study_prefix", "gpr_slice_vrel")
     print(f"Connecting to database: {storage_url}")
 
     # Query studies
@@ -351,7 +362,7 @@ def main(config_file: str = "dataset_builder.yaml", argv: Optional[List[str]] = 
             row_data: Dict[str, Any] = {
                 "study_name": s_name,
                 "h_target": h_t,
-                "v_target": v_t,
+                "v_rel_target": v_t,
                 "lambda_pos": float(best["params_lambda_pos"]),
                 "lambda_vel": float(best["params_lambda_vel"]),
                 "lambda_acc": float(best["params_lambda_acc"]),

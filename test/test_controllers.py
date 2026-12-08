@@ -421,17 +421,18 @@ def test_deadline_missed_cycles(model_wrapper):
 def test_disturbance_rejection_parameters_and_delta_H():
     """Verify ControllerConfig disturbance rejection parameters and Delta_H computation (Eq. 9)."""
     cfg = ControllerConfig()
+    assert cfg.use_soft_tube is False
     assert cfg.C_0 == 0.10
-    assert cfg.beta == 3.291
+    assert cfg.beta == 2.326
     assert cfg.T_f_bar == 0.3
     assert cfg.sigma_p == 0.015
-    assert cfg.sigma_v == 0.072
-    assert cfg.sigma_a == 0.196
+    assert cfg.sigma_v == 0.045
+    assert cfg.sigma_a == 0.20
 
     # Expected: beta * (sigma_p + sigma_v * T_f_bar + 0.5 * sigma_a * T_f_bar^2)
-    expected_delta_H = 3.291 * (0.015 + 0.072 * 0.3 + 0.5 * 0.196 * (0.3 ** 2))
+    expected_delta_H = 2.326 * (0.015 + 0.045 * 0.3 + 0.5 * 0.20 * (0.3 ** 2))
     assert np.isclose(cfg.delta_H, expected_delta_H, atol=1e-6)
-    assert np.isclose(cfg.delta_H, 0.149477, atol=1e-4)
+    assert np.isclose(cfg.delta_H, 0.087225, atol=1e-5)
 
 
 def test_disturbance_rejection_yaml_loading():
@@ -441,14 +442,44 @@ def test_disturbance_rejection_yaml_loading():
     data = load_yaml("controller_defaults.yaml")
     assert "C_0" in data
     assert data["C_0"] == 0.10
-    assert data["beta"] == 3.291
+    assert data["beta"] == 2.326
     assert data["T_f_bar"] == 0.3
+    assert data["use_soft_tube"] is False
 
     cfg = ControllerConfig()
     populate_controller_config(cfg, data)
     assert cfg.C_0 == 0.10
-    assert cfg.beta == 3.291
-    assert np.isclose(cfg.delta_H, 0.149477, atol=1e-4)
+    assert cfg.beta == 2.326
+    assert cfg.use_soft_tube is False
+    assert np.isclose(cfg.delta_H, 0.087225, atol=1e-5)
+
+
+def test_update_parameters_receives_v_rel_vr_minus_vh(model_wrapper):
+    """Verify BCFOptimalController.step passes v_rel = vr_min - vh_min to update_parameters."""
+    recorded = []
+
+    class RecordingController(BCFOptimalController):
+        def update_parameters(self, h: float, d: float, v_rel: float) -> None:
+            recorded.append((h, d, v_rel))
+
+    cfg = ControllerConfig(Tc=0.002)
+    ctrl = RecordingController(model_wrapper=model_wrapper, cfg=cfg, useCbf=True, keypoint_to_log=-1)
+    ctrl.reset_state(HOME)
+
+    out = ctrl.step(
+        obs_pos=np.array([[0.8, 0.2, 0.4]]),
+        obs_vel=np.array([[-0.35, 0.15, 0.0]]),
+        obs_acc=np.array([[0.0, 0.0, 0.0]]),
+        nominal_q=HOME,
+        nominal_Dq=np.ones(6) * 0.1,
+        nominal_DDq=np.zeros(6),
+    )
+
+    assert len(recorded) == 1
+    h_cb, d_cb, v_rel_cb = recorded[0]
+    assert h_cb == pytest.approx(out["h_min"])
+    assert d_cb == pytest.approx(out["d_min"])
+    assert v_rel_cb == pytest.approx(out["vr_min"] - out["vh_min"])
 
 
 def test_controllers_execution_with_disturbance_rejection(model_wrapper):

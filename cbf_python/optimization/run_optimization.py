@@ -399,7 +399,7 @@ def main(config_file: str = "optimization.yaml") -> None:
         base_defaults = {}
 
     merged_cfg = {**base_defaults, **ctrl_overrides}
-    use_soft_tube = bool(merged_cfg.get("use_soft_tube", True))
+    use_soft_tube = bool(merged_cfg.get("use_soft_tube", False))
 
     storage = None
     try:

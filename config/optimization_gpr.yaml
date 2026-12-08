@@ -6,7 +6,7 @@ database:
   sqlite_path: "optuna_gpr_grid.db"
 
 study:
-  name_prefix: "gpr_slice_capsule"
+  name_prefix: "gpr_slice_vrel"
   n_trials: 1000
   n_jobs: 4
   timeout: 300.0
@@ -14,19 +14,35 @@ study:
 
 episode:
   Tc: 0.002
-  duration: 2.0  # 2.0 second high-resolution encounter slice
+  duration: 0.50  # 0.50 second local encounter slice (~1.15x stopping horizon)
   delta_deg: 4.5  # Fixed hard-tube half-width [deg] matching controller_defaults.yaml
   alpha_cart_error: 2.0  # Weight on Cartesian path error inside performance metric
-  cruise_t_start: 1.30  # Time into nominal trajectory for high-speed cruising flight (~0.70 m/s)
+  scenarios:
+    - name: "fast_headon_tool"
+      t_start: 1.30
+      lateral_angle_deg: 0.0
+      target: "tool"
+    - name: "moderate_oblique_tool"
+      t_start: 7.72
+      lateral_angle_deg: 35.0
+      target: "tool"
+    - name: "slow_human_driven_tool"
+      t_start: 4.63
+      lateral_angle_deg: 0.0
+      target: "tool"
+    - name: "mid_link_capsule"
+      t_start: 10.81
+      lateral_angle_deg: 0.0
+      target: "mid_link"
 
 controller:
   C_0: 0.10
   use_soft_tube: false
-  # Robust Covariance Parameters (99.9% Gaussian confidence)
-  beta: 3.291
+  # Robust Covariance Parameters (99% one-sided Gaussian confidence)
+  beta: 2.326
   sigma_p: 0.015
-  sigma_v: 0.072
-  sigma_a: 0.196
+  sigma_v: 0.045
+  sigma_a: 0.20
   # Volumetric Capsule Distance Model
   use_capsules: true
   robot_capsule_radius: 0.025
@@ -37,38 +53,31 @@ controller:
     - "wrist_2_link"
     - "tool0"
 
-# Oversampled 2D grid definition for interaction regimes (h, v_rel)
+# Non-uniform 2D grid definition for interaction regimes (h, v_rel = v_r - v_h)
 grid:
-  # Safety margin h [m]: dense sampling near boundary (h <= 0.1), expanding towards open space
+  # Safety margin h [m]: concentrated around robust margin (~0.04-0.07m) and active transition band
   h_values:
-    - -0.05
-    - -0.025
-    - 0.0
-    - 0.025
-    - 0.05
-    - 0.075
+    - -0.04
+    - 0.00
+    - 0.03
+    - 0.06
     - 0.10
     - 0.15
-    - 0.20
-    - 0.25
-    - 0.30
-    - 0.40
-    - 0.50
+    - 0.22
+    - 0.32
+    - 0.45
     - 0.65
-    - 0.80
 
-  # Relative closing velocity v_rel [m/s]: from separating to fast closing
-  v_values:
-    - -0.4
-    - -0.2
-    - 0.0
-    - 0.2
+  # Relative line-of-sight velocity v_rel = v_r - v_h [m/s]: < 0 approaching, > 0 separating
+  v_rel_values:
+    - -1.5
+    - -1.1
+    - -0.8
+    - -0.5
+    - -0.3
+    - -0.1
+    - 0.1
     - 0.4
-    - 0.6
-    - 0.8
-    - 1.0
-    - 1.2
-    - 1.5
 
 # Controller Hyperparameter Optimization Search Ranges
 ranges:
@@ -80,4 +89,3 @@ ranges:
   gamma: [0.5, 15.0]
   # delta_deg is fixed via episode.delta_deg under hard tube (use_soft_tube: false) unless re-enabled:
   # delta_deg: [1.0, 10.0]
-

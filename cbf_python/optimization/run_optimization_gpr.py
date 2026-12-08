@@ -1,18 +1,19 @@
 """
 Optuna Multi-Objective Grid Optimization for GPR Dataset Generation.
 
-Executes 2-second in-flight encounter slices across an oversampled 2D grid
-of (h_target, v_rel) interaction regimes using NSGA-III to populate a 4D Pareto front:
+Executes 0.50-second multi-scenario encounter slices across an efficient 2D grid
+of (h_target, v_rel = v_r - v_h) interaction regimes using NSGA-III to populate
+a 4D Pareto front:
   1. Maximize: performance (Mean progression scaling minus weighted Cartesian tracking error)
   2. Maximize: safety_index_min (Worst-case capsule-aware barrier margin min(out["h_min"]) [m])
-  3. Minimize: normalized_jerk (Physical RMS joint jerk + velocity-error oscillation index)
-  4. Minimize: unfeasible_count (Count of QP solver fallback occurrences: out["unfeasible_cnt"] == "UNFEASIBLE")
+  3. Minimize: normalized_jerk (0.5 * mean + 0.5 * max physical normalized jerk across scenarios)
+  4. Minimize: unfeasible_count (Total QP solver fallback occurrences across scenarios)
 """
 
 from __future__ import annotations
 import argparse
 import itertools
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import optuna
@@ -35,6 +36,14 @@ from cbf_python.utils.simulation_helpers import (
 )
 
 
+DEFAULT_SCENARIOS: List[Dict[str, Any]] = [
+    {"name": "fast_headon_tool", "t_start": 1.30, "lateral_angle_deg": 0.0, "target": "tool"},
+    {"name": "moderate_oblique_tool", "t_start": 7.72, "lateral_angle_deg": 35.0, "target": "tool"},
+    {"name": "slow_human_driven_tool", "t_start": 4.63, "lateral_angle_deg": 0.0, "target": "tool"},
+    {"name": "mid_link_capsule", "t_start": 10.81, "lateral_angle_deg": 0.0, "target": "mid_link"},
+]
+
+
 def get_cruising_state(
     planner: SegmentedJointTrap,
     t_cruise: float,
@@ -48,20 +57,194 @@ def get_cruising_state(
     )
 
 
-def _calibrate_spawn_distance(
+def _compute_scenario_anchor_and_direction(
+    frames_p: np.ndarray,
+    frames_v: np.ndarray,
+    target: str = "tool",
+    lateral_angle_deg: float = 0.0,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute anchor position, anchor velocity, and obstacle approach unit vector u_dir."""
+    if target == "mid_link" and frames_p.shape[0] >= 2:
+        p_anc = 0.5 * (frames_p[0] + frames_p[1])
+        v_anc = 0.5 * (frames_v[0] + frames_v[1])
+        seg = frames_p[1] - frames_p[0]
+        seg_norm = float(np.linalg.norm(seg))
+        e_seg = (seg / seg_norm) if seg_norm > 1e-6 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+
+        away = p_anc - frames_p[-1]
+        u_dir = away - float(np.dot(away, e_seg)) * e_seg
+        v_perp = v_anc - float(np.dot(v_anc, e_seg)) * e_seg
+        if float(np.linalg.norm(v_perp)) > 1e-3 and float(np.dot(v_perp, away)) > 0.0:
+            u_dir = v_perp
+
+        u_norm = float(np.linalg.norm(u_dir))
+        if u_norm <= 1e-6:
+            fallback = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            u_dir = fallback - float(np.dot(fallback, e_seg)) * e_seg
+            u_norm = float(np.linalg.norm(u_dir))
+        u_dir = (u_dir / u_norm) if u_norm > 1e-6 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        return p_anc, v_anc, u_dir
+
+    p_anc = frames_p[-1]
+    v_anc = frames_v[-1]
+    v_norm = float(np.linalg.norm(v_anc))
+    u_vel = v_anc / v_norm if v_norm > 1e-4 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
+
+    if abs(lateral_angle_deg) > 1e-6:
+        n_lat = np.cross(np.array([0.0, 0.0, 1.0], dtype=np.float64), u_vel)
+        lat_norm = float(np.linalg.norm(n_lat))
+        n_lat = (n_lat / lat_norm) if lat_norm >= 1e-4 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        if n_lat[0] < 0.0:
+            n_lat = -n_lat
+        theta = float(np.deg2rad(lateral_angle_deg))
+        u_dir = np.cos(theta) * u_vel + np.sin(theta) * n_lat
+        u_dir = u_dir / max(1e-9, float(np.linalg.norm(u_dir)))
+    else:
+        u_dir = u_vel
+
+    return p_anc, v_anc, u_dir
+
+
+def _calibrate_spawn_state(
     ctrl: BCFOptimalController,
-    q_cruise: np.ndarray,
-    dq_cruise: np.ndarray,
-    p_ee: np.ndarray,
+    q0: np.ndarray,
+    dq0: np.ndarray,
+    frames_p: np.ndarray,
+    frames_v: np.ndarray,
+    p_anc: np.ndarray,
+    v_anc: np.ndarray,
     u_dir: np.ndarray,
     h_target: float,
-    v_target: float,
-    d_init: float,
-) -> float:
-    """Calibrate initial obstacle distance along u_dir so capsule-aware h_min(t=0) matches h_target."""
+    v_rel_target: float,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Calibrate initial obstacle (pos, vel) so capsule-aware h_min == h_target and vr - vh == v_rel_target."""
     cfg = ctrl.cfg
-    model = ctrl.model
+    nF = len(ctrl.frames_ids)
+    Jlins = np.zeros((nF, 3, ctrl.nq), dtype=np.float64)
+    dJlins = np.zeros((nF, 3, ctrl.nq), dtype=np.float64)
+
+    margin_C = cfg.C_0 if getattr(cfg, "C_0", None) is not None else cfg.C
+    r_total = (cfg.robot_capsule_radius + cfg.human_capsule_radius) if cfg.use_capsules else 0.0
+    vr_init = float(np.dot(-u_dir, v_anc))
+    vh_cmd = vr_init - v_rel_target
+
+    d_req = compute_required_d(
+        h=h_target,
+        v_r=vr_init,
+        v_h=vh_cmd,
+        a_h=0.0,
+        Tr=cfg.Tr,
+        a_s=cfg.a_s,
+        C=margin_C,
+        tc=cfg.Tc,
+    )
+    d_spawn = max(0.01, d_req + r_total)
+    obs_acc = np.zeros((1, 3), dtype=np.float64)
+    sigma_zero = np.zeros(4, dtype=np.float64)
+
+    obs_pos = (p_anc + d_spawn * u_dir).reshape(1, 3)
+    obs_vel = (-vh_cmd * u_dir).reshape(1, 3)
+    h_eval = h_target
+    vr_eval = vr_init
+    vh_eval = vh_cmd
+
+    for _ in range(8):
+        for _ in range(5):
+            obs_pos = (p_anc + d_spawn * u_dir).reshape(1, 3)
+            obs_vel = (-vh_cmd * u_dir).reshape(1, 3)
+            _, h_eval, _, vr_eval, vh_eval, *_ = append_cbf_rows_loop(
+                ctrl.A,
+                ctrl.c,
+                0,
+                frames_p,
+                frames_v,
+                obs_pos,
+                obs_vel,
+                obs_acc,
+                Jlins,
+                dJlins,
+                dq0,
+                cfg.Tr,
+                cfg.a_s,
+                margin_C,
+                cfg.gamma,
+                1e-12,
+                False,
+                -1,
+                0.0,
+                cfg.Tc,
+                sigma_zero,
+                cfg.beta,
+                ctrl.capsule_segments,
+                cfg.robot_capsule_radius,
+                cfg.human_capsule_radius,
+            )
+            err_h = h_target - float(h_eval)
+            if abs(err_h) < 1e-5:
+                break
+            d_spawn = max(0.01, d_spawn + err_h)
+
+        err_v = (float(vr_eval) - float(vh_eval)) - v_rel_target
+        if abs(h_target - float(h_eval)) < 1e-5 and abs(err_v) < 1e-4:
+            break
+
+        vh_cmd_new = vh_cmd + err_v
+        d_req_new = compute_required_d(
+            h=h_target,
+            v_r=float(vr_eval),
+            v_h=float(vr_eval) - v_rel_target,
+            a_h=0.0,
+            Tr=cfg.Tr,
+            a_s=cfg.a_s,
+            C=margin_C,
+            tc=cfg.Tc,
+        )
+        d_req_old = compute_required_d(
+            h=h_target,
+            v_r=float(vr_eval),
+            v_h=float(vh_eval),
+            a_h=0.0,
+            Tr=cfg.Tr,
+            a_s=cfg.a_s,
+            C=margin_C,
+            tc=cfg.Tc,
+        )
+        vh_cmd = vh_cmd_new
+        d_spawn = max(0.01, d_spawn + (d_req_new - d_req_old))
+
+    return obs_pos.astype(np.float64), obs_vel.astype(np.float64)
+
+
+def run_slice_episode(
+    cfg: ControllerConfig,
+    h_target: float,
+    v_rel_target: float,
+    t_cruise: float = 1.30,
+    duration: float = 0.50,
+    alpha_cart_error: float = 2.0,
+    lateral_angle_deg: float = 0.0,
+    target: str = "tool",
+    model_wrapper: Optional[Any] = None,
+    ctrl: Optional[BCFOptimalController] = None,
+    planner: Optional[SegmentedJointTrap] = None,
+) -> Dict[str, Any]:
+    """Execute a short encounter slice at a given posture, angle, and target link."""
+    if model_wrapper is None:
+        model_wrapper = loadSharework(UR10E_JOINTS)
+    model = model_wrapper.model
     data = model.createData()
+
+    if ctrl is None:
+        ctrl = BCFOptimalController(model_wrapper=model_wrapper, cfg=cfg, useCbf=True, keypoint_to_log=-1)
+
+    if planner is None:
+        planner = SegmentedJointTrap(Dq_max=cfg.Dq_max * 0.25, DDq_max=cfg.DDq_max * 0.125)
+        plan_path(planner, HOME.copy())
+    T_total = planner.computeTime()
+
+    # Fast-forward robot to scenario starting state
+    q_cruise, dq_cruise, _ = get_cruising_state(planner, t_cruise % T_total)
+    ctrl.reset_state(q_cruise, dq_cruise)
 
     pin.computeForwardKinematicsDerivatives(model, data, q_cruise, dq_cruise, np.zeros_like(q_cruise))
     pin.updateFramePlacements(model, data)
@@ -69,129 +252,31 @@ def _calibrate_spawn_distance(
     nF = len(ctrl.frames_ids)
     frames_p = np.zeros((nF, 3), dtype=np.float64)
     frames_v = np.zeros((nF, 3), dtype=np.float64)
-    Jlins = np.zeros((nF, 3, ctrl.nq), dtype=np.float64)
-    dJlins = np.zeros((nF, 3, ctrl.nq), dtype=np.float64)
-
     for i, f_id in enumerate(ctrl.frames_ids):
         frames_p[i, :] = data.oMf[f_id].translation
         twist = pin.getFrameVelocity(model, data, f_id, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED)
         frames_v[i, :] = twist.linear
 
-    margin_C = cfg.C_0 if getattr(cfg, "C_0", None) is not None else cfg.C
-    obs_vel = (-v_target * u_dir).reshape(1, 3)
-    obs_acc = np.zeros((1, 3), dtype=np.float64)
-    sigma_zero = np.zeros(4, dtype=np.float64)
-
-    d_spawn = max(0.01, float(d_init))
-    for _ in range(5):
-        obs_pos = (p_ee + d_spawn * u_dir).reshape(1, 3)
-        _, h_eval, *_ = append_cbf_rows_loop(
-            ctrl.A,
-            ctrl.c,
-            0,
-            frames_p,
-            frames_v,
-            obs_pos,
-            obs_vel,
-            obs_acc,
-            Jlins,
-            dJlins,
-            dq_cruise,
-            cfg.Tr,
-            cfg.a_s,
-            margin_C,
-            cfg.gamma,
-            1e-12,
-            False,
-            -1,
-            0.0,
-            cfg.Tc,
-            sigma_zero,
-            cfg.beta,
-            ctrl.capsule_segments,
-            cfg.robot_capsule_radius,
-            cfg.human_capsule_radius,
-        )
-        err = h_target - float(h_eval)
-        if abs(err) < 1e-5:
-            break
-        d_spawn = max(0.01, d_spawn + err)
-
-    return d_spawn
-
-
-def run_slice_episode(
-    cfg: ControllerConfig,
-    h_target: float,
-    v_target: float,
-    t_cruise: float = 1.30,
-    duration: float = 2.0,
-    alpha_cart_error: float = 2.0,
-) -> Dict[str, Any]:
-    """Execute a 2.0s encounter slice starting at steady cruising velocity."""
-    model_wrapper = loadSharework(UR10E_JOINTS)
-    model = model_wrapper.model
-    data = model.createData()
-
-    ctrl = BCFOptimalController(model_wrapper=model_wrapper, cfg=cfg, useCbf=True, keypoint_to_log=-1)
-
-    # Initialize nominal planner
-    planner = SegmentedJointTrap(Dq_max=cfg.Dq_max * 0.25, DDq_max=cfg.DDq_max * 0.125)
-    plan_path(planner, HOME.copy())
-    T_total = planner.computeTime()
-
-    # Fast-forward robot to cruising condition
-    q_cruise, dq_cruise, _ = get_cruising_state(planner, t_cruise % T_total)
-    ctrl.reset_state(q_cruise, dq_cruise)
-
-    # Determine Cartesian state of the tool frame at t_start
-    tool_frame_id = ctrl.tool_frame_id
-    pin.forwardKinematics(model, data, q_cruise, dq_cruise)
-    pin.updateFramePlacements(model, data)
-    T_tool = data.oMf[tool_frame_id]
-    p_ee = np.array(T_tool.translation, dtype=np.float64)
-
-    twist = pin.getFrameVelocity(model, data, tool_frame_id, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED)
-    v_ee = np.array(twist.linear, dtype=np.float64)
-    v_norm = float(np.linalg.norm(v_ee))
-
-    # Unit vector along motion direction
-    u_dir = v_ee / v_norm if v_norm > 1e-4 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
-
-    # Compute analytical required distance for target safety margin h, then calibrate for capsules
-    v_r_proj = -v_norm
-    margin_C = cfg.C_0 if getattr(cfg, "C_0", None) is not None else cfg.C
-    r_total = (cfg.robot_capsule_radius + cfg.human_capsule_radius) if cfg.use_capsules else 0.0
-    d_req = compute_required_d(
-        h=h_target,
-        v_r=v_r_proj,
-        v_h=v_target,
-        a_h=0.0,
-        Tr=cfg.Tr,
-        a_s=cfg.a_s,
-        C=margin_C,
-        tc=cfg.Tc,
+    p_anc, v_anc, u_dir = _compute_scenario_anchor_and_direction(
+        frames_p=frames_p,
+        frames_v=frames_v,
+        target=target,
+        lateral_angle_deg=lateral_angle_deg,
     )
-    d_init = max(0.01, d_req + r_total)
-    d_spawn = _calibrate_spawn_distance(
+
+    obs_positions, obs_velocities = _calibrate_spawn_state(
         ctrl=ctrl,
-        q_cruise=q_cruise,
-        dq_cruise=dq_cruise,
-        p_ee=p_ee,
+        q0=q_cruise,
+        dq0=dq_cruise,
+        frames_p=frames_p,
+        frames_v=frames_v,
+        p_anc=p_anc,
+        v_anc=v_anc,
         u_dir=u_dir,
         h_target=h_target,
-        v_target=v_target,
-        d_init=d_init,
+        v_rel_target=v_rel_target,
     )
-
-    # Spawn single obstacle in front of the robot's motion vector
-    p_obs = p_ee + d_spawn * u_dir
-    v_obs = -v_target * u_dir  # Closing velocity directed towards robot
-    a_obs = np.zeros(3, dtype=np.float64)
-
-    obs_positions = p_obs.reshape(1, 3)
-    obs_velocities = v_obs.reshape(1, 3)
-    obs_accelerations = a_obs.reshape(1, 3)
+    obs_accelerations = np.zeros((1, 3), dtype=np.float64)
 
     # Slicing loop metrics
     t = 0.0
@@ -202,6 +287,9 @@ def run_slice_episode(
     trajectory_error_sum = 0.0
     min_s_index = float("inf")
     h_initial = None
+    vr_initial = None
+    vh_initial = None
+    v_rel_initial = None
     violations = 0
     sum_penetration = 0.0
     unfeasible_count = 0
@@ -244,6 +332,9 @@ def run_slice_episode(
             s_index = float(out["h_min"])
             if h_initial is None:
                 h_initial = s_index
+                vr_initial = float(out["vr_min"])
+                vh_initial = float(out["vh_min"])
+                v_rel_initial = vr_initial - vh_initial
             if s_index < min_s_index:
                 min_s_index = s_index
             if s_index < 0.0:
@@ -270,6 +361,9 @@ def run_slice_episode(
                 "unfeasible_count": 1000,
                 "recovering_count": 0,
                 "h_initial": float(h_target),
+                "vr_initial": 0.0,
+                "vh_initial": 0.0,
+                "v_rel_initial": float(v_rel_target),
                 "mean_scaling": 0.0,
                 "mean_cart_err": 10.0,
                 "mean_traj_err": 10.0,
@@ -322,6 +416,9 @@ def run_slice_episode(
         "unfeasible_count": int(unfeasible_count),
         "recovering_count": int(recovering_count),
         "h_initial": float(h_initial) if h_initial is not None else float(h_target),
+        "vr_initial": float(vr_initial) if vr_initial is not None else 0.0,
+        "vh_initial": float(vh_initial) if vh_initial is not None else 0.0,
+        "v_rel_initial": float(v_rel_initial) if v_rel_initial is not None else float(v_rel_target),
         "mean_scaling": float(mean_scale),
         "mean_cart_err": float(mean_cart_err),
         "mean_traj_err": float(mean_traj_err),
@@ -336,17 +433,105 @@ def run_slice_episode(
     }
 
 
+def run_multi_scenario_slice(
+    cfg: ControllerConfig,
+    h_target: float,
+    v_rel_target: float,
+    scenarios: Optional[Sequence[Dict[str, Any]]] = None,
+    duration: float = 0.50,
+    alpha_cart_error: float = 2.0,
+) -> Dict[str, Any]:
+    """Evaluate a 4-scenario posture/angle/link ensemble at fixed (h_target, v_rel_target)."""
+    scenario_list = list(scenarios) if scenarios else DEFAULT_SCENARIOS
+
+    model_wrapper = loadSharework(UR10E_JOINTS)
+    ctrl = BCFOptimalController(model_wrapper=model_wrapper, cfg=cfg, useCbf=True, keypoint_to_log=-1)
+    planner = SegmentedJointTrap(Dq_max=cfg.Dq_max * 0.25, DDq_max=cfg.DDq_max * 0.125)
+    plan_path(planner, HOME.copy())
+
+    results: List[Dict[str, Any]] = []
+    for sc in scenario_list:
+        res = run_slice_episode(
+            cfg=cfg,
+            h_target=h_target,
+            v_rel_target=v_rel_target,
+            t_cruise=float(sc.get("t_start", 1.30)),
+            duration=duration,
+            alpha_cart_error=alpha_cart_error,
+            lateral_angle_deg=float(sc.get("lateral_angle_deg", 0.0)),
+            target=str(sc.get("target", "tool")),
+            model_wrapper=model_wrapper,
+            ctrl=ctrl,
+            planner=planner,
+        )
+        if res.get("failed", False):
+            return {
+                "performance": -10.0,
+                "safety_index_min": -10.0,
+                "normalized_jerk": 1e4,
+                "unfeasible_count": 1000,
+                "recovering_count": 0,
+                "h_initial": float(h_target),
+                "v_rel_initial": float(v_rel_target),
+                "h_initial_err_max": 10.0,
+                "v_rel_initial_err_max": 10.0,
+                "mean_scaling": 0.0,
+                "mean_cart_err": 10.0,
+                "mean_traj_err": 10.0,
+                "rms_jerk": 1e4,
+                "mean_osc": 10.0,
+                "tv_cart": 100.0,
+                "safety_penetration": 10.0,
+                "peak_penetration": 10.0,
+                "mean_penetration": 10.0,
+                "violation_rate": 1.0,
+                "n_scenarios": len(scenario_list),
+                "failed": True,
+            }
+        results.append(res)
+
+    perfs = [r["performance"] for r in results]
+    safes = [r["safety_index_min"] for r in results]
+    jerks = [r["normalized_jerk"] for r in results]
+
+    return {
+        "performance": float(np.mean(perfs)),
+        "safety_index_min": float(np.min(safes)),
+        "normalized_jerk": float(0.5 * np.mean(jerks) + 0.5 * np.max(jerks)),
+        "unfeasible_count": int(sum(r["unfeasible_count"] for r in results)),
+        "recovering_count": int(sum(r["recovering_count"] for r in results)),
+        "h_initial": float(results[0]["h_initial"]),
+        "v_rel_initial": float(results[0]["v_rel_initial"]),
+        "h_initial_err_max": float(max(abs(r["h_initial"] - h_target) for r in results)),
+        "v_rel_initial_err_max": float(max(abs(r["v_rel_initial"] - v_rel_target) for r in results)),
+        "mean_scaling": float(np.mean([r["mean_scaling"] for r in results])),
+        "mean_cart_err": float(np.mean([r["mean_cart_err"] for r in results])),
+        "mean_traj_err": float(np.mean([r["mean_traj_err"] for r in results])),
+        "rms_jerk": float(np.mean([r["rms_jerk"] for r in results])),
+        "mean_osc": float(np.mean([r["mean_osc"] for r in results])),
+        "tv_cart": float(np.mean([r["tv_cart"] for r in results])),
+        "safety_penetration": float(np.max([r["safety_penetration"] for r in results])),
+        "peak_penetration": float(np.max([r["peak_penetration"] for r in results])),
+        "mean_penetration": float(np.mean([r["mean_penetration"] for r in results])),
+        "violation_rate": float(np.mean([r["violation_rate"] for r in results])),
+        "n_scenarios": len(results),
+        "scenario_performances": [float(x) for x in perfs],
+        "scenario_safety_mins": [float(x) for x in safes],
+        "failed": False,
+    }
+
+
 def make_slice_objective(
     h_target: float,
-    v_target: float,
+    v_rel_target: float,
     opt_cfg: Dict[str, Any],
 ):
     """Build Optuna multi-objective evaluation function for a single (h, v_rel) cell."""
     ep_cfg = opt_cfg.get("episode", {})
     Tc = float(ep_cfg.get("Tc", 0.002))
-    duration = float(ep_cfg.get("duration", 2.0))
+    duration = float(ep_cfg.get("duration", 0.50))
     alpha_cart = float(ep_cfg.get("alpha_cart_error", 2.0))
-    t_cruise = float(ep_cfg.get("cruise_t_start", 1.30))
+    scenarios = ep_cfg.get("scenarios", DEFAULT_SCENARIOS)
     timeout = float(opt_cfg.get("study", {}).get("timeout", 300.0))
 
     ranges = opt_cfg.get("ranges", {})
@@ -394,11 +579,11 @@ def make_slice_objective(
 
         try:
             res = run_episode_with_timeout(
-                run_slice_episode,
+                run_multi_scenario_slice,
                 cfg=cfg,
                 h_target=h_target,
-                v_target=v_target,
-                t_cruise=t_cruise,
+                v_rel_target=v_rel_target,
+                scenarios=scenarios,
                 duration=duration,
                 alpha_cart_error=alpha_cart,
                 timeout=timeout,
@@ -410,8 +595,12 @@ def make_slice_objective(
         trial.set_user_attr("unfeasible_count", int(res["unfeasible_count"]))
         trial.set_user_attr("recovering_count", int(res["recovering_count"]))
         trial.set_user_attr("h_target", float(h_target))
-        trial.set_user_attr("v_target", float(v_target))
+        trial.set_user_attr("v_rel_target", float(v_rel_target))
+        trial.set_user_attr("n_scenarios", int(res["n_scenarios"]))
         trial.set_user_attr("h_initial", float(res["h_initial"]))
+        trial.set_user_attr("v_rel_initial", float(res["v_rel_initial"]))
+        trial.set_user_attr("h_initial_err_max", float(res["h_initial_err_max"]))
+        trial.set_user_attr("v_rel_initial_err_max", float(res["v_rel_initial_err_max"]))
         trial.set_user_attr("delta_deg", float(delta_deg))
         trial.set_user_attr("mean_scaling", float(res["mean_scaling"]))
         trial.set_user_attr("cartesian_error_mean_m", float(res["mean_cart_err"]))
@@ -434,7 +623,7 @@ def make_slice_objective(
     return objective
 
 
-def main(config_file: str = "optimization_gpr.yaml", argv: List[str] | None = None) -> None:
+def main(config_file: str = "optimization_gpr.yaml", argv: Optional[List[str]] = None) -> None:
     parser = argparse.ArgumentParser(description="Run Optuna GPR grid optimization")
     parser.add_argument("--config", type=str, default=config_file, help="Configuration YAML file")
     parser.add_argument("--max_points", type=int, default=None, help="Cap number of grid cells for testing")
@@ -457,21 +646,31 @@ def main(config_file: str = "optimization_gpr.yaml", argv: List[str] | None = No
     cfg_preview = ControllerConfig()
     populate_controller_config(cfg_preview, merged_ctrl)
 
-    h_values = [float(x) for x in grid_cfg.get("h_values", [0.0, 0.2, 0.5])]
-    v_values = [float(x) for x in grid_cfg.get("v_values", [0.0, 0.5, 1.0])]
+    h_values = [float(x) for x in grid_cfg.get("h_values", [-0.04, 0.0, 0.06, 0.15, 0.32, 0.65])]
+    v_rel_raw = grid_cfg.get("v_rel_values", grid_cfg.get("v_values", [-1.5, -0.8, -0.3, 0.1]))
+    v_rel_values = [float(x) for x in v_rel_raw]
 
-    all_grid_points = list(itertools.product(h_values, v_values))
+    scenarios = ep_cfg.get("scenarios", DEFAULT_SCENARIOS)
+    duration = float(ep_cfg.get("duration", 0.50))
+
+    all_grid_points = list(itertools.product(h_values, v_rel_values))
     if args.max_points is not None:
         all_grid_points = all_grid_points[: args.max_points]
 
-    delta_mode = "optimized" if "delta_deg" in ranges else f"fixed={float(ep_cfg.get('delta_deg', merged_ctrl.get('delta_deg', 4.5)))} deg"
+    delta_mode = (
+        "optimized"
+        if "delta_deg" in ranges
+        else f"fixed={float(ep_cfg.get('delta_deg', merged_ctrl.get('delta_deg', 4.5)))} deg"
+    )
     print(f"=== Starting GPR Grid Optimization across {len(all_grid_points)} Regimes ===")
     print(
-        f"Controller: soft_tube={cfg_preview.use_soft_tube}, use_capsules={cfg_preview.use_capsules}, "
-        f"links={cfg_preview.robot_links}, delta_deg={delta_mode}"
+        f"Controller: soft_tube={cfg_preview.use_soft_tube}, beta={cfg_preview.beta}, "
+        f"sigma=({cfg_preview.sigma_p}, {cfg_preview.sigma_v}, {cfg_preview.sigma_a}), "
+        f"use_capsules={cfg_preview.use_capsules}, links={cfg_preview.robot_links}, delta_deg={delta_mode}"
     )
+    print(f"Ensemble: duration={duration:.2f}s x {len(scenarios)} scenarios")
     print(f"h values ({len(h_values)}): {h_values}")
-    print(f"v values ({len(v_values)}): {v_values}")
+    print(f"v_rel values ({len(v_rel_values)}): {v_rel_values}")
 
     force_sqlite = bool(args.sqlite)
     use_sqlite_fallback = bool(db_cfg.get("use_sqlite_fallback", True))
@@ -494,13 +693,16 @@ def main(config_file: str = "optimization_gpr.yaml", argv: List[str] | None = No
             storage = f"sqlite:///{sqlite_path}"
             print(f"Using SQLite fallback storage: {storage}")
 
-    prefix = study_cfg.get("name_prefix", "gpr_slice_capsule")
+    prefix = study_cfg.get("name_prefix", "gpr_slice_vrel")
     n_trials = int(study_cfg.get("n_trials", 35))
     n_jobs = int(study_cfg.get("n_jobs", 1))
 
-    for idx, (h_t, v_t) in enumerate(all_grid_points):
-        study_name = f"{prefix}_h_{h_t:+.3f}_v_{v_t:+.2f}".replace("+", "p").replace("-", "m")
-        print(f"\n[{idx + 1}/{len(all_grid_points)}] Launching study '{study_name}' (h={h_t:.3f}, v={v_t:.2f})")
+    for idx, (h_t, v_rel_t) in enumerate(all_grid_points):
+        study_name = f"{prefix}_h_{h_t:+.3f}_vrel_{v_rel_t:+.2f}".replace("+", "p").replace("-", "m")
+        print(
+            f"\n[{idx + 1}/{len(all_grid_points)}] Launching study '{study_name}' "
+            f"(h={h_t:.3f}, v_rel={v_rel_t:.2f})"
+        )
 
         study = optuna.create_study(
             directions=["maximize", "maximize", "minimize", "minimize"],
@@ -516,7 +718,7 @@ def main(config_file: str = "optimization_gpr.yaml", argv: List[str] | None = No
 
         if needed_trials > 0:
             study.optimize(
-                make_slice_objective(h_target=h_t, v_target=v_t, opt_cfg=opt_cfg),
+                make_slice_objective(h_target=h_t, v_rel_target=v_rel_t, opt_cfg=opt_cfg),
                 n_trials=needed_trials,
                 n_jobs=n_jobs,
             )

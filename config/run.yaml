@@ -25,12 +25,12 @@ common:
     Tc: 0.002
     C: 0.25
     C_0: 0.10
-    beta: 3.291
+    beta: 2.326
     T_f_bar: 0.3
     sigma_p: 0.015
-    sigma_v: 0.072
-    sigma_a: 0.196
-    use_soft_tube: true
+    sigma_v: 0.045
+    sigma_a: 0.20
+    use_soft_tube: false
     lambda_tube: 1.0e5
     gamma: 5.949803744662194
     lambda_pos: 2098.0150948315577
