@@ -369,6 +369,7 @@ def main() -> None:
     ctrl.Dtrajectory_time = 1.0
 
     min_z_guard = float(tm_cfg.get("min_z_guardrail_m", 1.15))
+    max_x_guard = float(tm_cfg.get("max_x_guardrail_m", 0.45))
     max_y_guard = float(tm_cfg.get("max_abs_y_guardrail_m", 0.90))
     c_eff_margin = float((cfg.C_0 if cfg.C_0 is not None else cfg.C) + cfg.delta_H)
 
@@ -455,12 +456,13 @@ def main() -> None:
             ee_pos = out["end_effector_pos"]
             solve_ms = (time.perf_counter() - loop_start) * 1000.0
 
-            # 7d. Warn once if tool0 approaches the static table/rail/column envelope
-            if (ee_pos[2] < min_z_guard or abs(ee_pos[1]) > max_y_guard) and not guardrail_warned:
+            # 7d. Warn once if tool0 approaches the static table/rail/column/operator envelope
+            if (ee_pos[2] < min_z_guard or ee_pos[0] > max_x_guard or abs(ee_pos[1]) > max_y_guard) and not guardrail_warned:
                 guardrail_warned = True
                 print(
                     f"[GUARDRAIL WARNING t={t:.2f}s] tool0 near cell envelope: "
-                    f"z={ee_pos[2]:.3f}m (min {min_z_guard:.2f}m), y={ee_pos[1]:+.3f}m (max |y| {max_y_guard:.2f}m)"
+                    f"x={ee_pos[0]:.3f}m (max {max_x_guard:.2f}m), z={ee_pos[2]:.3f}m (min {min_z_guard:.2f}m), "
+                    f"y={ee_pos[1]:+.3f}m (max |y| {max_y_guard:.2f}m)"
                 )
 
             # 7e. Broadcast telemetry to standalone hri_logger_node (no local disk I/O)

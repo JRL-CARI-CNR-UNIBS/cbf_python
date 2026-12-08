@@ -82,7 +82,7 @@ controller:
   # --- Optimal QP weights loaded from Optuna CSV ---
   load_from_csv: true
   params_filename: "params_csv/best_trials_capsule_no_tube.csv"
-  rank: 1
+  rank: 10
   # Optional: select a specific Optuna trial ID instead of rank (and comment out rank):
   # trial_number: 8375
 
@@ -104,6 +104,7 @@ task_manager:
   stall_timeout_s: 3.0
   shared_goal_radius_m: 0.30
   min_z_guardrail_m: 1.15
+  max_x_guardrail_m: 0.45
   max_abs_y_guardrail_m: 0.90
 
 experiments:

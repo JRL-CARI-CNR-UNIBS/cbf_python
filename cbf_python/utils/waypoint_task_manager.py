@@ -106,6 +106,37 @@ def load_stations(cfg_dict: Dict[str, Any]) -> Dict[str, Station]:
     return stations
 
 
+def plan_station_segment(
+    q_start: np.ndarray,
+    q_goal: np.ndarray,
+    dq_max: np.ndarray,
+    ddq_max: np.ndarray,
+    stations: Dict[str, Station],
+    via_sweep_deg: float = 55.0,
+) -> Tuple[SegmentedJointTrap, float]:
+    """Build a SegmentedJointTrap from q_start to q_goal with tucked center via-point routing.
+
+    Long cross-table sweeps (|Delta q1| > via_sweep_deg spanning past the P3/P4 midpoint)
+    swing forward toward the operator edge if interpolated directly in joint space;
+    inserting the P3/P4 midpoint keeps tool0 cleanly over the workbench rail.
+    """
+    q0 = np.asarray(q_start, dtype=np.float64)
+    q1 = np.asarray(q_goal, dtype=np.float64)
+
+    planner = SegmentedJointTrap(Dq_max=dq_max, DDq_max=ddq_max)
+    planner.addWayPoint(q0)
+    if "P3" in stations and "P4" in stations:
+        q_center = 0.5 * (stations["P3"].q_rad + stations["P4"].q_rad)
+        q1_min, q1_max = min(q0[0], q1[0]), max(q0[0], q1[0])
+        if abs(q1[0] - q0[0]) > np.deg2rad(via_sweep_deg) and (q1_min < q_center[0] < q1_max):
+            planner.addWayPoint(q_center)
+    planner.addWayPoint(q1)
+
+    t_nom = float(planner.computeTime())
+    # Guard against zero-duration segments if start == goal
+    return planner, max(t_nom, 1e-3)
+
+
 class WaypointTaskManager:
     """Manages robot/human station schedules, segment replanning, and episode logging."""
 
@@ -186,13 +217,14 @@ class WaypointTaskManager:
         self._ep_unfeasible_steps = 0
 
     def plan_segment(self, q_start: np.ndarray, q_goal: np.ndarray) -> Tuple[SegmentedJointTrap, float]:
-        """Build a single-segment SegmentedJointTrap from q_start to q_goal."""
-        planner = SegmentedJointTrap(Dq_max=self.dq_max, DDq_max=self.ddq_max)
-        planner.addWayPoint(np.asarray(q_start, dtype=np.float64))
-        planner.addWayPoint(np.asarray(q_goal, dtype=np.float64))
-        t_nom = float(planner.computeTime())
-        # Guard against zero-duration segments if start == goal
-        return planner, max(t_nom, 1e-3)
+        """Build a SegmentedJointTrap from q_start to q_goal (via center corridor on long sweeps)."""
+        return plan_station_segment(
+            q_start=q_start,
+            q_goal=q_goal,
+            dq_max=self.dq_max,
+            ddq_max=self.ddq_max,
+            stations=self.stations,
+        )
 
     def initialize_first_segment(self, q_current: np.ndarray) -> Tuple[SegmentedJointTrap, float, str]:
         """Select initial (P_r, P_h) targets and plan the first segment from q_current."""

@@ -56,7 +56,7 @@ from sharework import loadSharework
 from cbf_python.trajectory.joint_interpolator import SegmentedJointTrap
 from cbf_python.utils.config_loader import load_yaml
 from cbf_python.utils.simulation_helpers import HOME, UR10E_JOINTS, compute_ee_pose
-from cbf_python.utils.waypoint_task_manager import load_stations
+from cbf_python.utils.waypoint_task_manager import Station, load_stations, plan_station_segment
 
 
 # Height of the top surface of rail_0 in Sharework world frame [m].
@@ -132,40 +132,43 @@ def _check_transition(
     q_b: np.ndarray,
     dq_max: np.ndarray,
     ddq_max: np.ndarray,
+    stations: dict[str, Station],
+    max_x_guard: float,
     model: pin.Model,
     data: pin.Data,
     cmodel: pin.GeometryModel,
     cdata: pin.GeometryData,
     tid: int,
     fid: int,
-    n_samples: int = 25,
-) -> Tuple[bool, float, float, str]:
-    """Sample a single-segment SegmentedJointTrap transition and check collisions/clearance."""
-    # Plan the exact single-segment trapezoidal joint trajectory used at runtime
-    planner = SegmentedJointTrap(Dq_max=dq_max, DDq_max=ddq_max)
-    planner.addWayPoint(q_a)
-    planner.addWayPoint(q_b)
-    T = float(planner.computeTime())
+    n_samples: int = 40,
+) -> Tuple[bool, float, float, float, str]:
+    """Sample a planned transition and check collisions, rail height, and operator-side x excursion."""
+    planner, T = plan_station_segment(q_a, q_b, dq_max, ddq_max, stations)
 
     min_tool_z = math.inf
     min_forearm_z = math.inf
+    max_tool_x = -math.inf
     collided = False
 
-    # Sample n_samples uniformly along [0, T] and inspect FK height + collisions at each sample
+    # Sample n_samples uniformly along [0, T] and inspect FK envelope + collisions at each sample
     for s in np.linspace(0.0, T, n_samples):
         qs, _, _ = planner.getMotionLaw(float(s))
         pt, _, _ = compute_ee_pose(qs, model, data, tid)
         pf, _, _ = compute_ee_pose(qs, model, data, fid)
         min_tool_z = min(min_tool_z, float(pt[2]))
         min_forearm_z = min(min_forearm_z, float(pf[2]))
+        max_tool_x = max(max_tool_x, float(pt[0]))
         pin.computeCollisions(model, data, cmodel, cdata, qs, True)
         if any(r.isCollision() for r in cdata.collisionResults):
             collided = True
             break
 
-    ok = (not collided) and (min_tool_z > RAIL_TOP_Z)
-    detail = f"{name_a}->{name_b}: T={T:.2f}s, min_tool_z={min_tool_z:.3f}m, collision={collided}"
-    return ok, min_tool_z, min_forearm_z, detail
+    ok = (not collided) and (min_tool_z > RAIL_TOP_Z) and (max_tool_x <= max_x_guard)
+    detail = (
+        f"{name_a}->{name_b}: T={T:.2f}s, min_tool_z={min_tool_z:.3f}m, "
+        f"max_tool_x={max_tool_x:.3f}m, collision={collided}"
+    )
+    return ok, min_tool_z, min_forearm_z, max_tool_x, detail
 
 
 def _check_ros_streams(cfg_file: str) -> bool:
@@ -246,11 +249,13 @@ def main() -> None:
         all_ok = all_ok and ok
 
     # --- Section 2: All 42 pairwise dynamic transitions ---
-    print("\n=== 2. Pairwise SegmentedJointTrap Trajectory Checks ===")
+    print("\n=== 2. Planned Transition & Envelope Checks ===")
     names = sorted(stations.keys())
+    max_x_guard = float(prog_cfg.get("task_manager", {}).get("max_x_guardrail_m", 0.45))
     failures: List[str] = []
     min_tool_z_global = math.inf
     min_forearm_z_global = math.inf
+    max_tool_x_global = -math.inf
     total_checked = 0
 
     # Check all 30 ordered station-to-station transitions (P_i -> P_j, i != j)
@@ -259,12 +264,14 @@ def main() -> None:
             if a == b:
                 continue
             total_checked += 1
-            ok, tz, fz, detail = _check_transition(
+            ok, tz, fz, tx, detail = _check_transition(
                 a, stations[a].q_rad, b, stations[b].q_rad,
-                dq_max, ddq_max, model, data, mw.collision_model, cdata, tid, fid,
+                dq_max, ddq_max, stations, max_x_guard,
+                model, data, mw.collision_model, cdata, tid, fid,
             )
             min_tool_z_global = min(min_tool_z_global, tz)
             min_forearm_z_global = min(min_forearm_z_global, fz)
+            max_tool_x_global = max(max_tool_x_global, tx)
             if not ok:
                 failures.append(detail)
 
@@ -275,12 +282,14 @@ def main() -> None:
             (a, stations[a].q_rad, "HOME", HOME),
         ]:
             total_checked += 1
-            ok, tz, fz, detail = _check_transition(
+            ok, tz, fz, tx, detail = _check_transition(
                 src_name, src_q, dst_name, dst_q,
-                dq_max, ddq_max, model, data, mw.collision_model, cdata, tid, fid,
+                dq_max, ddq_max, stations, max_x_guard,
+                model, data, mw.collision_model, cdata, tid, fid,
             )
             min_tool_z_global = min(min_tool_z_global, tz)
             min_forearm_z_global = min(min_forearm_z_global, fz)
+            max_tool_x_global = max(max_tool_x_global, tx)
             if not ok:
                 failures.append(detail)
 
@@ -291,7 +300,11 @@ def main() -> None:
             print("   -", f)
     else:
         print(f"  [PASS] {total_checked}/{total_checked} transitions (30 station pairs + 12 HOME) collision-free.")
-        print(f"         min tool0 z = {min_tool_z_global:.3f} m, min forearm z = {min_forearm_z_global:.3f} m (rail_0 top = {RAIL_TOP_Z:.3f} m).")
+        print(
+            f"         min tool0 z = {min_tool_z_global:.3f} m (rail_0 = {RAIL_TOP_Z:.3f} m), "
+            f"min forearm z = {min_forearm_z_global:.3f} m, "
+            f"max tool0 x = {max_tool_x_global:.3f} m (limit = {max_x_guard:.2f} m)."
+        )
 
     # --- Section 3: Optional live ROS 2 topic verification ---
     if args.check_ros:
