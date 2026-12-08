@@ -196,40 +196,65 @@ def _display_worker(
     root.title("Sharework Operator Cue")
     if fullscreen:
         root.attributes("-fullscreen", True)
-        width = max(320, int(root.winfo_screenwidth()))
-        height = max(240, int(root.winfo_screenheight()))
     else:
-        width, height = 960, 720
-        root.geometry(f"{width}x{height}")
+        root.geometry("960x720")
 
     root.configure(background="#111111")
+    root.update_idletasks()
+    root.update()
 
-    # Pre-render all station cues plus RETREAT once so switching takes < 1 ms
+    init_w = int(root.winfo_width())
+    init_h = int(root.winfo_height())
+    if init_w <= 1 or init_h <= 1:
+        init_w, init_h = (960, 720)
+
+    # Pre-render all station cues plus RETREAT at actual window/monitor size
     cache: Dict[str, ImageTk.PhotoImage] = {}
-    for st_name in station_names:
-        cache[st_name] = ImageTk.PhotoImage(
-            render_station_fullscreen_image(st_name, width, height)
-        )
-    cache["RETREAT"] = ImageTk.PhotoImage(render_retreat_screen_image(width, height))
+    current_size: List[int] = [0, 0]
+    current_cue: List[str] = [station_names[0] if station_names else "RETREAT"]
 
-    initial_cue = station_names[0] if station_names else "RETREAT"
-    label = tk.Label(root, image=cache[initial_cue], borderwidth=0, highlightthickness=0)
+    label = tk.Label(root, borderwidth=0, highlightthickness=0, anchor="center")
     label.pack(fill="both", expand=True)
 
+    def _rebuild_cache(w: int, h: int) -> None:
+        if w < 100 or h < 100 or (w, h) == tuple(current_size):
+            return
+        current_size[0], current_size[1] = w, h
+        cache.clear()
+        for st_name in station_names:
+            cache[st_name] = ImageTk.PhotoImage(
+                render_station_fullscreen_image(st_name, w, h)
+            )
+        cache["RETREAT"] = ImageTk.PhotoImage(render_retreat_screen_image(w, h))
+
     def _apply_cue(cue: str) -> None:
+        current_cue[0] = cue
+        w, h = current_size[0], current_size[1]
         if cue not in cache:
             cache[cue] = ImageTk.PhotoImage(
-                render_retreat_screen_image(width, height)
+                render_retreat_screen_image(w, h)
                 if cue == "RETREAT"
-                else render_station_fullscreen_image(cue, width, height)
+                else render_station_fullscreen_image(cue, w, h)
             )
         bg = "#FFFFFF" if cue == "RETREAT" else "#111111"
         root.configure(background=bg)
         label.configure(image=cache[cue], background=bg)
 
+    def _on_configure(event: Any) -> None:
+        if event.widget is not root:
+            return
+        w, h = int(event.width), int(event.height)
+        if w >= 100 and h >= 100 and (w, h) != tuple(current_size):
+            _rebuild_cache(w, h)
+            _apply_cue(current_cue[0])
+
+    _rebuild_cache(init_w, init_h)
+    _apply_cue(current_cue[0])
+
     def _on_close(_event: Any = None) -> None:
         root.destroy()
 
+    root.bind("<Configure>", _on_configure)
     root.bind("<Escape>", _on_close)
     root.bind("q", _on_close)
 
