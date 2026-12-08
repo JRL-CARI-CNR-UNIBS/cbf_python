@@ -1,13 +1,35 @@
 """
 Optuna Multi-Objective Grid Optimization for GPR Dataset Generation.
 
-Executes 0.50-second multi-scenario encounter slices across an efficient 2D grid
-of (h_target, v_rel = v_r - v_h) interaction regimes using NSGA-III to populate
-a 4D Pareto front:
-  1. Maximize: performance (Mean progression scaling minus weighted Cartesian tracking error)
-  2. Maximize: safety_index_min (Worst-case capsule-aware barrier margin min(out["h_min"]) [m])
-  3. Minimize: normalized_jerk (0.5 * mean + 0.5 * max physical normalized jerk across scenarios)
-  4. Minimize: unfeasible_count (Total QP solver fallback occurrences across scenarios)
+Workflow Overview
+-----------------
+To train a Gaussian Process Regression (GPR) model that adapts QP controller
+weights online, we first build an Optuna database of Pareto-optimal parameter
+sets across a 2D interaction grid of ``(h_target, v_rel_target)``:
+
+  - ``h_target`` [m]: Initial stopping-horizon safety margin ``h = d_min - C_0``
+    (``h >= 0`` is inside the safe set; ``h < 0`` is a protective violation).
+  - ``v_rel_target = v_r - v_h`` [m/s]: Line-of-sight relative velocity from the
+    obstacle toward the robot (``v_rel < 0`` means approaching / closing;
+    ``v_rel > 0`` means separating).
+
+Why 0.50 s Local Slices + a 4-Scenario Ensemble?
+------------------------------------------------
+1. **Short horizon (0.50 s = 250 steps at 500 Hz):** Long constant-velocity
+   encounters cause ``(h, v_rel)`` to drift across multiple grid cells (regime
+   smearing) and can force unavoidable collisions through a hard joint-space
+   tube (``use_soft_tube=False``). A 0.50 s window matches the robot's reaction
+   and braking timescale (~0.43 s) so metrics remain tied to ``(h_target, v_rel_target)``.
+2. **4-scenario ensemble:** Evaluating one posture and speed split risks
+   overfitting to a single Jacobian conditioning or robot-driven braking. Running
+   four complementary scenarios per trial forces Optuna to pick generalizable weights.
+
+NSGA-III Objectives (4D Pareto Front per Grid Cell)
+---------------------------------------------------
+  1. Maximize ``performance``: mean trajectory scaling minus weighted Cartesian error.
+  2. Maximize ``safety_index_min``: worst-case capsule-aware ``h_min`` across all steps/scenarios.
+  3. Minimize ``normalized_jerk``: ``0.5 * mean + 0.5 * max`` of physical jerk + oscillation.
+  4. Minimize ``unfeasible_count``: total QP fallback cycles (``"UNFEASIBLE"``) across scenarios.
 """
 
 from __future__ import annotations
@@ -36,6 +58,12 @@ from cbf_python.utils.simulation_helpers import (
 )
 
 
+# Four deterministic encounter scenarios evaluated per Optuna trial so a single
+# parameter vector cannot overfit to one arm posture, approach angle, or v_r/v_h split:
+#   1. fast_headon_tool      : High-speed tool cruise (~0.70 m/s), head-on -> robot-driven braking.
+#   2. moderate_oblique_tool : Medium lateral sweep (~0.45 m/s), 35 deg oblique -> scaling vs. evasion.
+#   3. slow_human_driven_tool: Low speed / lower manipulability (~0.15 m/s) -> human-driven closing.
+#   4. mid_link_capsule      : Medium sweep (~0.53 m/s), obstacle aimed at forearm capsule wall.
 DEFAULT_SCENARIOS: List[Dict[str, Any]] = [
     {"name": "fast_headon_tool", "t_start": 1.30, "lateral_angle_deg": 0.0, "target": "tool"},
     {"name": "moderate_oblique_tool", "t_start": 7.72, "lateral_angle_deg": 35.0, "target": "tool"},
@@ -48,7 +76,12 @@ def get_cruising_state(
     planner: SegmentedJointTrap,
     t_cruise: float,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Sample cruising state from the nominal planner."""
+    """Sample an in-flight state ``(q, dq, ddq)`` from the nominal path planner.
+
+    Starting "in-flight" at ``t_cruise`` (rather than from zero velocity at rest)
+    is essential so the robot already carries realistic cruising momentum when the
+    safety encounter begins.
+    """
     q_nom, dq_nom, ddq_nom = planner.getMotionLaw(t_cruise)
     return (
         np.array(q_nom, dtype=np.float64),
@@ -63,7 +96,19 @@ def _compute_scenario_anchor_and_direction(
     target: str = "tool",
     lateral_angle_deg: float = 0.0,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute anchor position, anchor velocity, and obstacle approach unit vector u_dir."""
+    """Determine the robot anchor point, its velocity, and obstacle approach direction ``u_dir``.
+
+    Note: ``u_dir`` points *from* the robot anchor *toward* the spawned obstacle, so
+    a positive obstacle speed ``vh_cmd`` moves along ``-u_dir`` (closing toward the robot).
+
+    - ``target == "mid_link"``: Anchors at the midpoint of the proximal capsule
+      (``frames_p[0] -> frames_p[1]``) and builds an outward normal perpendicular to
+      the capsule axis facing away from ``tool0`` so the obstacle tests the cylinder
+      wall rather than hitting the distal wrist/tool first.
+    - ``target == "tool"``: Anchors at ``tool0`` (``frames_p[-1]``) along the tool's
+      motion direction ``u_vel``, optionally tilted horizontally by ``lateral_angle_deg``
+      toward the operator side (``+x``) for oblique reach encounters.
+    """
     if target == "mid_link" and frames_p.shape[0] >= 2:
         p_anc = 0.5 * (frames_p[0] + frames_p[1])
         v_anc = 0.5 * (frames_v[0] + frames_v[1])
@@ -71,6 +116,8 @@ def _compute_scenario_anchor_and_direction(
         seg_norm = float(np.linalg.norm(seg))
         e_seg = (seg / seg_norm) if seg_norm > 1e-6 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
 
+        # Project "away from tool0" orthogonal to the link axis so the obstacle
+        # approaches the forearm cylinder wall without triggering wrist/tool first.
         away = p_anc - frames_p[-1]
         u_dir = away - float(np.dot(away, e_seg)) * e_seg
         v_perp = v_anc - float(np.dot(v_anc, e_seg)) * e_seg
@@ -85,12 +132,14 @@ def _compute_scenario_anchor_and_direction(
         u_dir = (u_dir / u_norm) if u_norm > 1e-6 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
         return p_anc, v_anc, u_dir
 
+    # Tool-frame anchor: align with current tool Cartesian velocity vector
     p_anc = frames_p[-1]
     v_anc = frames_v[-1]
     v_norm = float(np.linalg.norm(v_anc))
     u_vel = v_anc / v_norm if v_norm > 1e-4 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
 
     if abs(lateral_angle_deg) > 1e-6:
+        # Build horizontal normal orthogonal to u_vel, oriented toward +x (operator side)
         n_lat = np.cross(np.array([0.0, 0.0, 1.0], dtype=np.float64), u_vel)
         lat_norm = float(np.linalg.norm(n_lat))
         n_lat = (n_lat / lat_norm) if lat_norm >= 1e-4 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
@@ -117,7 +166,24 @@ def _calibrate_spawn_state(
     h_target: float,
     v_rel_target: float,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Calibrate initial obstacle (pos, vel) so capsule-aware h_min == h_target and vr - vh == v_rel_target."""
+    """Calibrate initial obstacle ``(pos, vel)`` for exact ``(h_target, v_rel_target)``.
+
+    Why an iterative calibration loop is needed
+    -------------------------------------------
+    ``compute_required_d(...) + r_total`` gives an accurate analytical starting guess
+    for a single point along ``u_dir``, *but* the real controller evaluates all robot
+    link capsules simultaneously and uses causality lower bound ``tc``. Another link
+    or segment projection can therefore become the critical (minimum-``h``) pair,
+    shifting ``h_min(0)`` and ``v_rel(0)`` by several centimeters or cm/s.
+
+    We resolve this with a nested fixed-point loop calling ``append_cbf_rows_loop``
+    with ``HAS_CBF=False`` (read-only distance/margin evaluation, no QP assembly):
+      - **Inner loop:** Nudges spawn distance ``d_spawn`` so the critical capsule
+        pair reports ``h_min(0) == h_target`` within ``1e-5 m``.
+      - **Outer loop:** Adjusts obstacle speed ``vh_cmd`` (plus analytical distance
+        compensation ``d_req_new - d_req_old``) so ``vr_min - vh_min == v_rel_target``
+        within ``1e-4 m/s``.
+    """
     cfg = ctrl.cfg
     nF = len(ctrl.frames_ids)
     Jlins = np.zeros((nF, 3, ctrl.nq), dtype=np.float64)
@@ -125,6 +191,8 @@ def _calibrate_spawn_state(
 
     margin_C = cfg.C_0 if getattr(cfg, "C_0", None) is not None else cfg.C
     r_total = (cfg.robot_capsule_radius + cfg.human_capsule_radius) if cfg.use_capsules else 0.0
+
+    # Initial projection along line of sight: robot moving along -u_dir approaches obstacle
     vr_init = float(np.dot(-u_dir, v_anc))
     vh_cmd = vr_init - v_rel_target
 
@@ -149,6 +217,7 @@ def _calibrate_spawn_state(
     vh_eval = vh_cmd
 
     for _ in range(8):
+        # Inner loop: converge d_spawn for the current obstacle speed vh_cmd
         for _ in range(5):
             obs_pos = (p_anc + d_spawn * u_dir).reshape(1, 3)
             obs_vel = (-vh_cmd * u_dir).reshape(1, 3)
@@ -169,7 +238,7 @@ def _calibrate_spawn_state(
                 margin_C,
                 cfg.gamma,
                 1e-12,
-                False,
+                False,  # HAS_CBF=False: read-only barrier evaluation without writing QP rows
                 -1,
                 0.0,
                 cfg.Tc,
@@ -188,6 +257,7 @@ def _calibrate_spawn_state(
         if abs(h_target - float(h_eval)) < 1e-5 and abs(err_v) < 1e-4:
             break
 
+        # Outer loop: correct vh_cmd and analytically re-seed d_spawn to avoid lag
         vh_cmd_new = vh_cmd + err_v
         d_req_new = compute_required_d(
             h=h_target,
@@ -228,7 +298,14 @@ def run_slice_episode(
     ctrl: Optional[BCFOptimalController] = None,
     planner: Optional[SegmentedJointTrap] = None,
 ) -> Dict[str, Any]:
-    """Execute a short encounter slice at a given posture, angle, and target link."""
+    """Execute one local encounter slice starting at calibrated ``(h_target, v_rel_target)``.
+
+    Optional ``model_wrapper``, ``ctrl``, and ``planner`` may be passed in by
+    ``run_multi_scenario_slice`` so Pinocchio/URDF loading is done only once per trial.
+    """
+    # ------------------------------------------------------------------
+    # 1. Setup & Reuse of Model / Controller / Nominal Planner
+    # ------------------------------------------------------------------
     if model_wrapper is None:
         model_wrapper = loadSharework(UR10E_JOINTS)
     model = model_wrapper.model
@@ -242,7 +319,9 @@ def run_slice_episode(
         plan_path(planner, HOME.copy())
     T_total = planner.computeTime()
 
-    # Fast-forward robot to scenario starting state
+    # ------------------------------------------------------------------
+    # 2. In-Flight Kinematics & Calibrated Obstacle Spawning
+    # ------------------------------------------------------------------
     q_cruise, dq_cruise, _ = get_cruising_state(planner, t_cruise % T_total)
     ctrl.reset_state(q_cruise, dq_cruise)
 
@@ -278,7 +357,9 @@ def run_slice_episode(
     )
     obs_accelerations = np.zeros((1, 3), dtype=np.float64)
 
-    # Slicing loop metrics
+    # ------------------------------------------------------------------
+    # 3. Closed-Loop 500 Hz Simulation & Metric Accumulation
+    # ------------------------------------------------------------------
     t = 0.0
     trajectory_time = 0.0
     nsteps = 0
@@ -315,6 +396,7 @@ def run_slice_episode(
                 nominal_Dq=nominal_Dq,
                 nominal_DDq=nominal_DDq,
             )
+            # 3a. Path progression scaling and tool Cartesian tracking error
             curr_scaling = float(out["Dtrajectory_time"])
             ee_pos = out["end_effector_pos"]
             ee_nom = out["Tbt_nominal"].translation
@@ -323,12 +405,15 @@ def run_slice_episode(
             sum_cart_error += cart_err
             trajectory_error_sum += float(out["trajectory_error"])
 
+            # 3b. QP feasibility vs. tube recovery accounting
+            # Only actual QP fallback steps ("UNFEASIBLE") count toward unfeasible_count;
+            # post-fallback contraction steps ("RECOVERING") are tracked separately.
             if out["unfeasible_cnt"] == "UNFEASIBLE":
                 unfeasible_count += 1
             elif out["unfeasible_cnt"] == "RECOVERING":
                 recovering_count += 1
 
-            # Capsule-aware dynamic SSM barrier margin across all monitored links
+            # 3c. Capsule-aware stopping-horizon safety margin h_min across all links
             s_index = float(out["h_min"])
             if h_initial is None:
                 h_initial = s_index
@@ -341,7 +426,9 @@ def run_slice_episode(
                 violations += 1
                 sum_penetration += (-s_index)
 
-            # Physical joint jerk and velocity-error sign-reversal oscillation
+            # 3d. Physical joint jerk (du/dt) and velocity-error sign-reversal oscillation
+            # dot_e compares actual dq against the time-scaled nominal velocity
+            # curr_scaling * nominal_Dq so slowing down smoothly is not penalized.
             ddq = out["ddq"]
             dot_e = out["dq"] - curr_scaling * nominal_Dq
             if nsteps > 0:
@@ -354,6 +441,7 @@ def run_slice_episode(
             u_prev = ddq.copy()
 
         except Exception:
+            # Numerical failure / divergence: return worst-case sentinel penalties
             return {
                 "performance": -10.0,
                 "safety_index_min": -10.0,
@@ -377,7 +465,7 @@ def run_slice_episode(
                 "failed": True,
             }
 
-        # Propagate obstacle in simulation
+        # Advance obstacle along constant-velocity straight-line trajectory
         obs_positions[0] += obs_velocities[0] * Tc
 
         t += Tc
@@ -385,6 +473,9 @@ def run_slice_episode(
         sum_scale += curr_scaling
         nsteps += 1
 
+    # ------------------------------------------------------------------
+    # 4. Episode Summary Metrics
+    # ------------------------------------------------------------------
     steps_safe = max(1, nsteps)
     mean_scale = sum_scale / steps_safe
     mean_cart_err = sum_cart_error / steps_safe
@@ -400,13 +491,14 @@ def run_slice_episode(
 
     rms_jerk = float(np.sqrt(sum_jerk_sq / max(1, nsteps - 1))) if nsteps > 1 else 0.0
     mean_osc = float(sum_osc / max(1, nsteps - 1)) if nsteps > 1 else 0.0
+    # Normalize physical jerk (~1000 rad/s^3) + oscillation into O(1) dimensionless scale
     normalized_jerk = float((rms_jerk + 100.0 * mean_osc) / 1000.0)
 
-    # Diagnostic TV Cartesian error
+    # Legacy diagnostic: Total Variation (TV) of Cartesian error [mm/step]
     err_arr = np.array(traj_cart_error_log)
     tv_cart = float(np.sum(np.abs(np.diff(err_arr))) / steps_safe) * 1000.0 if len(err_arr) > 1 else 0.0
 
-    # Combined Task Performance Metric (maximize)
+    # Task Performance Objective (maximize): progression minus weighted Cartesian deviation
     perf_metric = float(mean_scale - alpha_cart_error * mean_cart_err)
 
     return {
@@ -441,7 +533,18 @@ def run_multi_scenario_slice(
     duration: float = 0.50,
     alpha_cart_error: float = 2.0,
 ) -> Dict[str, Any]:
-    """Evaluate a 4-scenario posture/angle/link ensemble at fixed (h_target, v_rel_target)."""
+    """Evaluate a posture/angle/link scenario ensemble at fixed ``(h_target, v_rel_target)``.
+
+    Builds the Pinocchio UR10e model, controller, and nominal planner once per trial
+    and resets the controller cleanly before each scenario.
+
+    Ensemble Aggregation Rationale
+    ------------------------------
+      - ``performance``      : ``mean`` across scenarios (balanced average productivity).
+      - ``safety_index_min`` : ``min`` across scenarios (worst-case safety cannot be hidden).
+      - ``normalized_jerk``  : ``0.5 * mean + 0.5 * max`` (penalizes single-posture chatter).
+      - ``unfeasible_count`` : ``sum`` across scenarios (prefers zero fallbacks everywhere).
+    """
     scenario_list = list(scenarios) if scenarios else DEFAULT_SCENARIOS
 
     model_wrapper = loadSharework(UR10E_JOINTS)
@@ -526,7 +629,21 @@ def make_slice_objective(
     v_rel_target: float,
     opt_cfg: Dict[str, Any],
 ):
-    """Build Optuna multi-objective evaluation function for a single (h, v_rel) cell."""
+    """Build an Optuna objective closure for one ``(h_target, v_rel_target)`` grid cell.
+
+    Configuration Layering
+    ----------------------
+    Base defaults from ``controller_defaults.yaml`` are merged with the ``controller``
+    block of ``optimization_gpr.yaml`` (defaulting ``use_soft_tube=False``).
+
+    Decision Variables & Tube Scaling
+    ---------------------------------
+    Positive QP weights ``(lambda_pos, lambda_vel, lambda_acc, lambda_scaling, gamma)``
+    are sampled in log-space across decades. Under hard tube (``use_soft_tube=False``),
+    ``delta_deg`` is typically fixed via ``episode.delta_deg`` (unless explicitly
+    enabled in ``ranges``) and scaled along the UR10e chain as ``[1, 1, 2, 2, 4, 4]``
+    from shoulder to wrist joints.
+    """
     ep_cfg = opt_cfg.get("episode", {})
     Tc = float(ep_cfg.get("Tc", 0.002))
     duration = float(ep_cfg.get("duration", 0.50))
@@ -572,11 +689,13 @@ def make_slice_objective(
         else:
             delta_deg = fixed_delta_deg
 
-        # Scale joint tube limits accordingly
+        # Scale joint-space tube half-widths distally along the 6-DOF arm: [1, 1, 2, 2, 4, 4] * delta_deg
         cfg.delta_q_max[0:2] = np.deg2rad(np.array([1, 1], dtype=np.float64) * delta_deg)
         cfg.delta_q_max[2:4] = np.deg2rad(np.array([1, 1], dtype=np.float64) * delta_deg) * 2.0
         cfg.delta_q_max[4:6] = np.deg2rad(np.array([1, 1], dtype=np.float64) * delta_deg) * 4.0
 
+        # Execute in an isolated child process with hard timeout so stalled or crashing
+        # trials return worst-case sentinel penalties instead of aborting the study.
         try:
             res = run_episode_with_timeout(
                 run_multi_scenario_slice,
@@ -591,7 +710,7 @@ def make_slice_objective(
         except (TimeoutError, Exception):
             return -10.0, -10.0, 1e4, 1000.0
 
-        # Store rich diagnostics as trial user attributes
+        # Persist detailed diagnostics as Optuna user_attrs for downstream dataset filtering
         trial.set_user_attr("unfeasible_count", int(res["unfeasible_count"]))
         trial.set_user_attr("recovering_count", int(res["recovering_count"]))
         trial.set_user_attr("h_target", float(h_target))
@@ -624,6 +743,22 @@ def make_slice_objective(
 
 
 def main(config_file: str = "optimization_gpr.yaml", argv: Optional[List[str]] = None) -> None:
+    """Entry point: iterate over the 2D ``(h, v_rel)`` grid and populate Optuna studies.
+
+    CLI Options
+    -----------
+    - ``--config``    : YAML configuration file (default: ``optimization_gpr.yaml``).
+    - ``--max_points``: Optional cap on grid cells for quick smoke testing.
+    - ``--sqlite``    : Force local SQLite storage instead of the PostgreSQL URL.
+
+    Study Naming & Resumability
+    ---------------------------
+    Each grid cell gets a deterministic study name encoding its coordinates
+    (e.g. ``gpr_slice_vrel_h_m0.040_vrel_m0.50``), which ``build_gpr_dataset.py``
+    parses back into ``(h_target, v_rel_target)``. Because ``load_if_exists=True``
+    is enabled and ``needed_trials = max(0, n_trials - completed_count)``,
+    interrupted grid runs can be safely resumed from where they stopped.
+    """
     parser = argparse.ArgumentParser(description="Run Optuna GPR grid optimization")
     parser.add_argument("--config", type=str, default=config_file, help="Configuration YAML file")
     parser.add_argument("--max_points", type=int, default=None, help="Cap number of grid cells for testing")
@@ -672,6 +807,7 @@ def main(config_file: str = "optimization_gpr.yaml", argv: Optional[List[str]] =
     print(f"h values ({len(h_values)}): {h_values}")
     print(f"v_rel values ({len(v_rel_values)}): {v_rel_values}")
 
+    # Storage setup: prefer PostgreSQL RDBStorage when configured, with optional SQLite fallback
     force_sqlite = bool(args.sqlite)
     use_sqlite_fallback = bool(db_cfg.get("use_sqlite_fallback", True))
     db_url = str(db_cfg.get("url", "") or "").strip()
@@ -698,6 +834,7 @@ def main(config_file: str = "optimization_gpr.yaml", argv: Optional[List[str]] =
     n_jobs = int(study_cfg.get("n_jobs", 1))
 
     for idx, (h_t, v_rel_t) in enumerate(all_grid_points):
+        # Encode sign explicitly ('p'/'m') so study names stay valid SQL/Optuna identifiers
         study_name = f"{prefix}_h_{h_t:+.3f}_vrel_{v_rel_t:+.2f}".replace("+", "p").replace("-", "m")
         print(
             f"\n[{idx + 1}/{len(all_grid_points)}] Launching study '{study_name}' "

@@ -7,7 +7,7 @@ database:
 
 study:
   name_prefix: "gpr_slice_vrel"
-  n_trials: 1000
+  n_trials: 2500
   n_jobs: 4
   timeout: 300.0
   sampler: "NSGAIIISampler"  # Multi-objective sampler for 4D Pareto fronts
