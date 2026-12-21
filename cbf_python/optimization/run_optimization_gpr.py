@@ -638,11 +638,12 @@ def make_slice_objective(
 
     Decision Variables & Tube Scaling
     ---------------------------------
-    Positive QP weights ``(lambda_pos, lambda_vel, lambda_acc, lambda_scaling, gamma)``
-    are sampled in log-space across decades. Under hard tube (``use_soft_tube=False``),
-    ``delta_deg`` is typically fixed via ``episode.delta_deg`` (unless explicitly
-    enabled in ``ranges``) and scaled along the UR10e chain as ``[1, 1, 2, 2, 4, 4]``
-    from shoulder to wrist joints.
+    Positive QP parameters ``(lambda_pos, lambda_vel, lambda_acc, gamma)`` are sampled
+    in log-space across decades relative to the canonical gauge weight
+    ``episode.lambda_scaling`` (default ``1.0``), unless ``lambda_scaling`` is explicitly
+    enabled in ``ranges``. Under hard tube (``use_soft_tube=False``), ``delta_deg`` is
+    typically fixed via ``episode.delta_deg`` (unless explicitly enabled in ``ranges``)
+    and scaled along the UR10e chain as ``[1, 1, 2, 2, 4, 4]`` from shoulder to wrist.
     """
     ep_cfg = opt_cfg.get("episode", {})
     Tc = float(ep_cfg.get("Tc", 0.002))
@@ -661,22 +662,26 @@ def make_slice_objective(
 
     merged_ctrl = {"use_soft_tube": False, **base_defaults, **ctrl_overrides}
     fixed_delta_deg = float(ep_cfg.get("delta_deg", merged_ctrl.get("delta_deg", 4.5)))
+    fixed_lambda_scaling = float(ep_cfg.get("lambda_scaling", 1.0))
 
     def objective(trial: optuna.Trial) -> Tuple[float, float, float, float]:
         cfg = ControllerConfig()
         populate_controller_config(cfg, merged_ctrl)
         cfg.Tc = Tc
 
-        p_r = [float(x) for x in ranges.get("lambda_pos", [100.0, 100000.0])]
-        v_r = [float(x) for x in ranges.get("lambda_vel", [0.01, 100.0])]
-        a_r = [float(x) for x in ranges.get("lambda_acc", [1e-11, 1e-4])]
-        s_r = [float(x) for x in ranges.get("lambda_scaling", [5.0, 500.0])]
+        p_r = [float(x) for x in ranges.get("lambda_pos", [1.0, 20000.0])]
+        v_r = [float(x) for x in ranges.get("lambda_vel", [2.0e-5, 25.0])]
+        a_r = [float(x) for x in ranges.get("lambda_acc", [1.0e-9, 1.0e-4])]
         g_r = [float(x) for x in ranges.get("gamma", [0.5, 15.0])]
 
         cfg.lambda_pos = trial.suggest_float("lambda_pos", p_r[0], p_r[1], log=True)
         cfg.lambda_vel = trial.suggest_float("lambda_vel", v_r[0], v_r[1], log=True)
         cfg.lambda_acc = trial.suggest_float("lambda_acc", a_r[0], a_r[1], log=True)
-        cfg.lambda_scaling = trial.suggest_float("lambda_scaling", s_r[0], s_r[1], log=True)
+        if "lambda_scaling" in ranges:
+            s_r = [float(x) for x in ranges["lambda_scaling"]]
+            cfg.lambda_scaling = trial.suggest_float("lambda_scaling", s_r[0], s_r[1], log=True)
+        else:
+            cfg.lambda_scaling = fixed_lambda_scaling
         cfg.gamma = trial.suggest_float("gamma", g_r[0], g_r[1], log=True)
 
         if cfg.use_soft_tube and "lambda_tube" in ranges:
@@ -721,6 +726,7 @@ def make_slice_objective(
         trial.set_user_attr("h_initial_err_max", float(res["h_initial_err_max"]))
         trial.set_user_attr("v_rel_initial_err_max", float(res["v_rel_initial_err_max"]))
         trial.set_user_attr("delta_deg", float(delta_deg))
+        trial.set_user_attr("lambda_scaling", float(cfg.lambda_scaling))
         trial.set_user_attr("mean_scaling", float(res["mean_scaling"]))
         trial.set_user_attr("cartesian_error_mean_m", float(res["mean_cart_err"]))
         trial.set_user_attr("joint_traj_err_rad", float(res["mean_traj_err"]))
@@ -797,11 +803,17 @@ def main(config_file: str = "optimization_gpr.yaml", argv: Optional[List[str]] =
         if "delta_deg" in ranges
         else f"fixed={float(ep_cfg.get('delta_deg', merged_ctrl.get('delta_deg', 4.5)))} deg"
     )
+    scaling_mode = (
+        "optimized"
+        if "lambda_scaling" in ranges
+        else f"fixed={float(ep_cfg.get('lambda_scaling', 1.0))}"
+    )
     print(f"=== Starting GPR Grid Optimization across {len(all_grid_points)} Regimes ===")
     print(
         f"Controller: soft_tube={cfg_preview.use_soft_tube}, beta={cfg_preview.beta}, "
         f"sigma=({cfg_preview.sigma_p}, {cfg_preview.sigma_v}, {cfg_preview.sigma_a}), "
-        f"use_capsules={cfg_preview.use_capsules}, links={cfg_preview.robot_links}, delta_deg={delta_mode}"
+        f"use_capsules={cfg_preview.use_capsules}, links={cfg_preview.robot_links}, "
+        f"delta_deg={delta_mode}, lambda_scaling={scaling_mode}"
     )
     print(f"Ensemble: duration={duration:.2f}s x {len(scenarios)} scenarios")
     print(f"h values ({len(h_values)}): {h_values}")

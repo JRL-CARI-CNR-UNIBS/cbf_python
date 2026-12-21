@@ -112,6 +112,15 @@ def test_end_to_end_gpr_optimization_and_dataset_builder(tmp_path: Path):
 
     run_optimization_gpr.main(argv=["--config", str(opt_yaml), "--sqlite"])
 
+    # Verify lambda_scaling is fixed via episode.lambda_scaling (not sampled as an Optuna param)
+    import optuna
+    smoke_study = optuna.load_study(
+        study_name="gpr_slice_smoke_h_p0.060_vrel_m0.50",
+        storage=f"sqlite:///{db_path}",
+    )
+    assert "lambda_scaling" not in smoke_study.trials[0].params
+    assert smoke_study.trials[0].user_attrs["lambda_scaling"] == pytest.approx(1.0)
+
     base_builder = load_yaml("dataset_builder.yaml")
     base_builder["database"] = {
         "use_sqlite": True,
@@ -162,6 +171,245 @@ def test_end_to_end_gpr_optimization_and_dataset_builder(tmp_path: Path):
     assert len(df_smooth) == 2
     assert np.allclose(df_smooth["v_rel_target"].to_numpy(), -0.5)
     assert df_smooth["metric_normalized_jerk"].notna().all()
+    for col in ["log_ratio_pos", "log_ratio_vel", "log_ratio_acc"]:
+        assert col in df_smooth.columns
+
+    # Coherent mode via --mode coherent (default config strategy)
+    out_coherent_csv = tmp_path / "gpr_coherent.csv"
+    build_gpr_dataset.main(argv=["--config", str(builder_yaml), "--output", str(out_coherent_csv), "--mode", "coherent"])
+    df_coh = pd.read_csv(out_coherent_csv)
+    assert len(df_coh) == 2
+    for col in [
+        "log_ratio_pos",
+        "log_ratio_vel",
+        "log_ratio_acc",
+        "log_gamma",
+        "h_eff",
+        "w_safe",
+        "cell_min_unfeasible",
+        "cell_feasible",
+        "safety_iqr",
+        "pool_size",
+        "std_log_ratio_pos",
+        "std_log_ratio_vel",
+        "std_log_ratio_acc",
+        "std_log_gamma",
+    ]:
+        assert col in df_coh.columns
+    assert np.allclose(df_coh["lambda_scaling"].to_numpy(), 1.0)
+    assert np.allclose(df_coh["log_ratio_pos"].to_numpy(), df_coh["log_lambda_pos"].to_numpy())
+
+
+def test_fixed_and_legacy_lambda_scaling_compatibility():
+    """Verify build_cell_candidate_pool supports both user_attrs (fixed) and params (legacy) lambda_scaling."""
+    coh_cfg = {
+        "infeas_tol_abs": 2,
+        "infeas_tol_rel": 0.05,
+        "use_pareto_front": False,
+        "safety_floor": None,
+        "max_normalized_jerk": 10.0,
+        "pool_epsilon": 1.0,
+        "min_pool_size": 1,
+    }
+    df_new = pd.DataFrame(
+        {
+            "values_performance": [0.8, 0.9],
+            "values_safety_index_min": [0.1, 0.12],
+            "values_normalized_jerk": [1.0, 1.1],
+            "user_attrs_unfeasible_count": [0, 0],
+            "params_lambda_pos": [100.0, 200.0],
+            "params_lambda_vel": [0.5, 1.0],
+            "params_lambda_acc": [1e-7, 1e-6],
+            "params_gamma": [2.0, 4.0],
+            "user_attrs_lambda_scaling": [1.0, 1.0],
+        }
+    )
+    pool_new = build_gpr_dataset.build_cell_candidate_pool(df_new, h_target=0.1, v_rel_target=-0.3, coh_cfg=coh_cfg)
+    assert np.allclose(pool_new["Z"][:, 0], np.log10([100.0, 200.0]))
+
+    df_legacy = df_new.drop(columns=["user_attrs_lambda_scaling"]).copy()
+    df_legacy["params_lambda_scaling"] = [10.0, 10.0]
+    pool_legacy = build_gpr_dataset.build_cell_candidate_pool(
+        df_legacy, h_target=0.1, v_rel_target=-0.3, coh_cfg=coh_cfg
+    )
+    assert np.allclose(pool_legacy["Z"][:, 0], np.log10([10.0, 20.0]))
+
+
+def test_unified_feasibility_band_when_umin_zero_and_positive():
+    """Verify feasibility band applies for both u_min == 0 (abs tol) and u_min > 0 (rel tol)."""
+    coh_cfg = {
+        "infeas_tol_abs": 2,
+        "infeas_tol_rel": 0.05,
+        "use_pareto_front": False,
+        "safety_floor": None,
+        "max_normalized_jerk": 10.0,
+        "pool_epsilon": 1.0,
+        "min_pool_size": 1,
+    }
+
+    def _make_df(unfeas_values):
+        n = len(unfeas_values)
+        return pd.DataFrame(
+            {
+                "values_performance": [0.8] * n,
+                "values_safety_index_min": [0.1] * n,
+                "values_normalized_jerk": [1.0] * n,
+                "user_attrs_unfeasible_count": unfeas_values,
+                "params_lambda_pos": [1000.0] * n,
+                "params_lambda_vel": [1.0] * n,
+                "params_lambda_acc": [1e-6] * n,
+                "params_lambda_scaling": [10.0] * n,
+                "params_gamma": [2.0] * n,
+            }
+        )
+
+    # u_min == 0 -> band is [0, 2]; trial with 3 must be excluded
+    pool_zero = build_gpr_dataset.build_cell_candidate_pool(
+        _make_df([0, 1, 2, 3, 10]), h_target=0.2, v_rel_target=-0.3, coh_cfg=coh_cfg
+    )
+    assert pool_zero["cell_feasible"] is True
+    assert pool_zero["cell_min_unfeasible"] == 0
+    assert set(pool_zero["pool_df"]["user_attrs_unfeasible_count"].tolist()) == {0, 1, 2}
+
+    # u_min == 100 -> tol = max(2, 5.0) = 5.0, band is [100, 105]; trial with 106 must be excluded
+    pool_pos = build_gpr_dataset.build_cell_candidate_pool(
+        _make_df([100, 102, 105, 106, 120]), h_target=0.0, v_rel_target=-1.1, coh_cfg=coh_cfg
+    )
+    assert pool_pos["cell_feasible"] is False
+    assert pool_pos["cell_min_unfeasible"] == 100
+    assert set(pool_pos["pool_df"]["user_attrs_unfeasible_count"].tolist()) == {100, 102, 105}
+
+
+def test_c2_empty_fallback_preserves_smoothness_gate():
+    """Verify both legacy and coherent modes relax to quantile instead of dropping smoothness."""
+    rows = []
+    for i, jerk in enumerate([3.0, 3.2, 3.5, 4.0, 8.0, 9.5]):
+        rows.append(
+            {
+                "values_performance": 0.5 + 0.08 * i,  # Highest-jerk trial is fastest
+                "values_safety_index_min": 0.15,
+                "values_normalized_jerk": jerk,
+                "user_attrs_unfeasible_count": 0,
+                "params_lambda_pos": 1000.0,
+                "params_lambda_vel": 1.0,
+                "params_lambda_acc": 1e-6,
+                "params_lambda_scaling": 10.0,
+                "params_gamma": 2.0,
+            }
+        )
+    df = pd.DataFrame(rows)
+
+    # Legacy hard proximity (max_normalized_jerk=2.5 < min jerk 3.0)
+    lex_cfg = load_yaml("dataset_builder.yaml")["lexicographic"]
+    best_hard = build_gpr_dataset.select_lexicographic_trial(
+        df, h_target=0.05, lex_cfg={**lex_cfg, "hard_switching": True}
+    )
+    assert best_hard["values_normalized_jerk"] <= 4.0
+
+    # Legacy smooth (base_max_normalized_jerk=2.0 < min jerk 3.0)
+    best_smooth = build_gpr_dataset.select_lexicographic_trial(
+        df, h_target=0.05, lex_cfg={**lex_cfg, "hard_switching": False}
+    )
+    assert best_smooth["values_normalized_jerk"] <= 4.0
+
+    # Coherent mode (max_normalized_jerk=2.5 < min jerk 3.0 -> relaxes to q=0.30)
+    coh_cfg = {
+        "infeas_tol_abs": 2,
+        "infeas_tol_rel": 0.05,
+        "use_pareto_front": False,
+        "safety_floor": 0.0,
+        "max_normalized_jerk": 2.5,
+        "fallback_smooth_quantile": 0.30,
+        "pool_epsilon": 1.0,
+        "min_pool_size": 1,
+    }
+    pool = build_gpr_dataset.build_cell_candidate_pool(df, h_target=0.05, v_rel_target=-0.5, coh_cfg=coh_cfg)
+    assert pool["pool_df"]["values_normalized_jerk"].max() <= 3.5
+
+
+def test_filter_grid_studies_pins_upper_endpoints():
+    """Verify subsampling retains the upper boundary points on both h and v_rel axes."""
+    coords = {f"s_{h}_{v}": (h, v) for h in [0.0, 0.1, 0.2, 0.3] for v in [-1.0, -0.5, 0.0, 0.5]}
+    selected = build_gpr_dataset.filter_grid_studies(
+        coords,
+        {
+            "min_h": -1.0,
+            "max_h": 1.0,
+            "min_v_rel": -2.0,
+            "max_v_rel": 2.0,
+            "subsample_h_step": 2,
+            "subsample_v_rel_step": 2,
+        },
+    )
+    hs = sorted(set(h for h, _ in selected.values()))
+    vs = sorted(set(v for _, v in selected.values()))
+    assert hs == [0.0, 0.2, 0.3]
+    assert vs == [-1.0, 0.0, 0.5]
+
+
+def test_spatial_coherence_smooths_flat_plateaus():
+    """Verify ICM selection aligns adjacent cells across flat utility plateaus."""
+    hs = [0.0, 0.1, 0.2]
+    vs = [-0.5, 0.0, 0.5]
+    cell_pools = {}
+    for hi, h in enumerate(hs):
+        for vi, v in enumerate(vs):
+            # Alternate which candidate wins tiny tie-breaking noise without regularization
+            if (hi, vi) in ((0, 0), (2, 2)):
+                # Strong anchor cells fixed at z0 = 0.0 (corner 0,0) and 0.2 (corner 2,2)
+                anchor = 0.0 if (hi, vi) == (0, 0) else 0.2
+                Z = np.array([[anchor, 0.0, -5.0, 0.5]])
+                utility = np.array([1.0])
+            else:
+                # Flat utility plateau with wild noise option (3.0) barely ahead of smooth option (0.1)
+                wild = 3.0 if (hi + vi) % 2 == 0 else -3.0
+                Z = np.array([[wild, 0.0, -5.0, 0.5], [0.1, 0.0, -5.0, 0.5]])
+                utility = np.array([0.995, 0.990])
+            cell_pools[(h, v)] = {
+                "pool_df": pd.DataFrame(),
+                "utility": utility,
+                "Z": Z,
+                "z_std": np.std(Z, axis=0),
+            }
+
+    argmax_sel = {k: int(np.argmax(p["utility"])) for k, p in cell_pools.items()}
+    icm_sel = build_gpr_dataset.select_spatially_coherent_grid(
+        cell_pools, spatial_reg_weight=0.05, icm_sweeps=20
+    )
+
+    def _mean_adj_diff(sel_map):
+        grid = np.array([[cell_pools[(h, v)]["Z"][sel_map[(h, v)], 0] for v in vs] for h in hs])
+        dh = np.abs(np.diff(grid, axis=0)).mean()
+        dv = np.abs(np.diff(grid, axis=1)).mean()
+        return 0.5 * (dh + dv)
+
+    assert _mean_adj_diff(icm_sel) < 0.1 * _mean_adj_diff(argmax_sel)
+
+
+def test_diagnostics_plot_saves_png(tmp_path: Path):
+    """Verify save_diagnostics_plot writes a valid PNG file in headless mode."""
+    rows = []
+    for h in [0.0, 0.1, 0.2]:
+        for v in [-0.5, 0.0, 0.5]:
+            rows.append(
+                {
+                    "h_target": h,
+                    "v_rel_target": v,
+                    "log_ratio_pos": 2.0 + h,
+                    "log_ratio_vel": -1.0 + 0.5 * v,
+                    "log_ratio_acc": -6.0,
+                    "log_gamma": 0.5 + 0.3 * h,
+                    "metric_safety_index_min": h,
+                    "metric_unfeasible_count": 0 if v >= 0 else 5,
+                    "cell_feasible": bool(v >= 0),
+                }
+            )
+    df = pd.DataFrame(rows)
+    loo = build_gpr_dataset.compute_gpr_loo_diagnostics(df)
+    plot_path = tmp_path / "diag.png"
+    build_gpr_dataset.save_diagnostics_plot(df, str(plot_path), loo_metrics=loo)
+    assert plot_path.exists()
+    assert plot_path.stat().st_size > 1000
 
 
 def test_select_lexicographic_trial_legacy_tv_cart_and_outlier_filtering():
