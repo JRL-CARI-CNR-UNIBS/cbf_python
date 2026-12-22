@@ -16,9 +16,10 @@ How it works
    (it never switches robot controllers or sends any joint commands).
 2. Prompts the operator in the terminal (`>>> REACH TO [Px] <<<`) using a
    deterministic random sequence across P1-P6.
-3. Advances automatically to the next cue once any skeleton keypoint dwells
-   within `human_arrival_radius_m` of the cued station for
-   `human_arrival_dwell_s` seconds (with a 6.0 s timeout fallback so recording
+3. Advances automatically to the next cue once strictly the left hand keypoint
+   (ZED BODY_18 LEFT_WRIST, index 7) dwells within `human_arrival_radius_m`
+   of the cued station for `human_arrival_dwell_s` seconds (ignoring jumps
+   above `human_arrival_max_jump_m`, with a 6.0 s timeout fallback so recording
    never stalls).
 4. Writes all sampled positions, velocities, and accelerations at `--hz` (default
    60 Hz) to a `PoseReader`-compatible CSV tagged with `is_world_frame=1` so
@@ -82,6 +83,8 @@ def main() -> None:
     prog_cfg = load_yaml(args.config)
     stations = load_stations(prog_cfg)
     tm_cfg = prog_cfg.get("task_manager", {})
+    arr_kp_idx = int(tm_cfg.get("human_arrival_keypoint_index", 7))
+    arr_max_jump = float(tm_cfg.get("human_arrival_max_jump_m", 0.35))
     arr_rad = float(tm_cfg.get("human_arrival_radius_m", 0.15))
     arr_dwell = float(tm_cfg.get("human_arrival_dwell_s", 0.30))
 
@@ -113,6 +116,7 @@ def main() -> None:
     dt = 1.0 / max(1.0, args.hz)
     t_start = time.monotonic()
     dwell = 0.0
+    last_hand_pos = None
     cue_elapsed = 0.0
     rows: List[dict] = []
     max_kp = 0
@@ -147,23 +151,40 @@ def main() -> None:
             if k > 0:
                 rows.append(row)
 
-            # Check whether any finite keypoint has dwelled near the cued station
+            # Check whether strictly the left hand keypoint has dwelled steadily near the cued station
             cue_elapsed += dt
             target_xyz = stations[curr_target].xyz
+            hand_p = bridge.getKeypointPositions(arr_kp_idx, max_age_sec=0.5)
             arrived = False
-            if k > 0:
-                valid = np.all(np.isfinite(obs_p), axis=1)
-                if np.any(valid):
-                    d_min = float(np.min(np.linalg.norm(obs_p[valid] - target_xyz[None, :], axis=1)))
-                    if d_min <= arr_rad:
-                        dwell += dt
+            if hand_p.shape[0] > 0:
+                valid_h = np.all(np.isfinite(hand_p), axis=1)
+                if np.any(valid_h):
+                    pts_h = hand_p[valid_h]
+                    dists_h = np.linalg.norm(pts_h - target_xyz[None, :], axis=1)
+                    best_i = int(np.argmin(dists_h))
+                    closest_h = pts_h[best_i]
+                    jumped = (
+                        last_hand_pos is not None
+                        and arr_max_jump > 0.0
+                        and float(np.linalg.norm(closest_h - last_hand_pos)) > arr_max_jump
+                    )
+                    last_hand_pos = closest_h.copy()
+                    if float(dists_h[best_i]) <= arr_rad:
+                        dwell = 0.0 if jumped else (dwell + dt)
                     else:
                         dwell = 0.0
                     arrived = dwell >= arr_dwell
+                else:
+                    last_hand_pos = None
+                    dwell = 0.0
+            else:
+                last_hand_pos = None
+                dwell = 0.0
 
             # Advance cue on arrival OR after 6.0 s timeout so recording never hangs
             if arrived or cue_elapsed >= 6.0:
                 dwell = 0.0
+                last_hand_pos = None
                 cue_elapsed = 0.0
                 choices = [n for n in station_names if n != curr_target]
                 curr_target = str(rng.choice(choices))

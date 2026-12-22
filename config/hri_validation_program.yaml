@@ -96,6 +96,8 @@ controller:
 task_manager:
   robot_goal_pos_tol_rad: 0.02
   robot_goal_vel_tol_rad_s: 0.05
+  human_arrival_keypoint_index: 7   # ZED BODY_18 LEFT_WRIST (left hand only; ignores legs/torso/blur)
+  human_arrival_max_jump_m: 0.35    # Single-step displacement jump [m] that resets dwell against ZED teleports/blurs
   human_arrival_radius_m: 0.15
   human_arrival_dwell_s: 0.30
   human_retreat_x_m: 0.60

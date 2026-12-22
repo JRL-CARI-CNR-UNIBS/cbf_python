@@ -130,6 +130,33 @@ def render_retreat_screen_image(width: int, height: int) -> Image.Image:
     return canvas
 
 
+def render_idle_screen_image(width: int, height: int, text: str = "NO STATION") -> Image.Image:
+    """Render a neutral dark fullscreen screen when no station is actively reached."""
+    canvas = Image.new("RGB", (width, height), "#111111")
+    draw = ImageDraw.Draw(canvas)
+
+    target_w = width * 0.65
+    target_h = height * 0.25
+    font_size = max(20, int(min(width, height) * 0.08))
+    font = _load_bold_font(font_size)
+    while font_size > 20:
+        font = _load_bold_font(font_size)
+        bbox = draw.textbbox((0, 0), text, font=font)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        if tw <= target_w and th <= target_h:
+            break
+        font_size = max(20, int(font_size * 0.90))
+
+    bbox = draw.textbbox((0, 0), text, font=font)
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+    tx = (width - tw) / 2.0 - bbox[0]
+    ty = (height - th) / 2.0 - bbox[1]
+    draw.text((tx, ty), text, fill="#666666", font=font)
+    return canvas
+
+
 def generate_printable_station_markers(
     output_dir: Path,
     station_names: Iterable[str] = DEFAULT_STATION_NAMES,
@@ -187,6 +214,7 @@ def _display_worker(
     cmd_queue: Any,
     station_names: tuple[str, ...],
     fullscreen: bool,
+    initial_cue: Optional[str] = None,
 ) -> None:
     """Spawned child process running the Tkinter cue window independently of 500 Hz control."""
     import tkinter as tk
@@ -208,10 +236,11 @@ def _display_worker(
     if init_w <= 1 or init_h <= 1:
         init_w, init_h = (960, 720)
 
-    # Pre-render all station cues plus RETREAT at actual window/monitor size
+    # Pre-render all station cues plus RETREAT and NONE at actual window/monitor size
     cache: Dict[str, ImageTk.PhotoImage] = {}
     current_size: List[int] = [0, 0]
-    current_cue: List[str] = [station_names[0] if station_names else "RETREAT"]
+    default_cue = initial_cue if initial_cue is not None else (station_names[0] if station_names else "RETREAT")
+    current_cue: List[str] = [str(default_cue)]
 
     label = tk.Label(root, borderwidth=0, highlightthickness=0, anchor="center")
     label.pack(fill="both", expand=True)
@@ -226,16 +255,19 @@ def _display_worker(
                 render_station_fullscreen_image(st_name, w, h)
             )
         cache["RETREAT"] = ImageTk.PhotoImage(render_retreat_screen_image(w, h))
+        cache["NONE"] = ImageTk.PhotoImage(render_idle_screen_image(w, h))
 
     def _apply_cue(cue: str) -> None:
         current_cue[0] = cue
         w, h = current_size[0], current_size[1]
         if cue not in cache:
-            cache[cue] = ImageTk.PhotoImage(
-                render_retreat_screen_image(w, h)
-                if cue == "RETREAT"
-                else render_station_fullscreen_image(cue, w, h)
-            )
+            if cue == "RETREAT":
+                img = render_retreat_screen_image(w, h)
+            elif cue == "NONE":
+                img = render_idle_screen_image(w, h)
+            else:
+                img = render_station_fullscreen_image(cue, w, h)
+            cache[cue] = ImageTk.PhotoImage(img)
         bg = "#FFFFFF" if cue == "RETREAT" else "#111111"
         root.configure(background=bg)
         label.configure(image=cache[cue], background=bg)
@@ -294,11 +326,13 @@ class OperatorCueDisplay:
         *,
         enabled: bool = True,
         fullscreen: bool = True,
+        initial_cue: Optional[str] = None,
     ) -> None:
         self._station_names = tuple(station_names)
         self._enabled = bool(enabled)
         self._fullscreen = bool(fullscreen)
-        self._last_cue: Optional[str] = None
+        self._initial_cue = initial_cue
+        self._last_cue: Optional[str] = str(initial_cue) if initial_cue is not None else None
         self._ctx = None
         self._queue = None
         self._proc = None
@@ -315,13 +349,13 @@ class OperatorCueDisplay:
         self._queue = self._ctx.Queue()
         self._proc = self._ctx.Process(
             target=_display_worker,
-            args=(self._queue, self._station_names, self._fullscreen),
+            args=(self._queue, self._station_names, self._fullscreen, self._initial_cue),
             daemon=True,
         )
         self._proc.start()
 
     def set_cue(self, cue: str) -> None:
-        """Display either a station marker ('P1'..'P6') or 'RETREAT'."""
+        """Display a station marker ('P1'..'P6'), 'RETREAT', or 'NONE'."""
         if not self._enabled or self._queue is None:
             return
         if cue == self._last_cue:
@@ -339,6 +373,14 @@ class OperatorCueDisplay:
     def show_retreat(self) -> None:
         """Convenience wrapper to display the black-on-white RETREAT screen."""
         self.set_cue("RETREAT")
+
+    def show_none(self) -> None:
+        """Convenience wrapper to display the neutral dark NO STATION screen."""
+        self.set_cue("NONE")
+
+    def is_closed(self) -> bool:
+        """Return True if the display subprocess was spawned and has exited."""
+        return self._proc is not None and self._proc.exitcode is not None
 
     def close(self) -> None:
         """Terminate the isolated display child process cleanly."""

@@ -3,6 +3,7 @@ ROS 2 JointState and ForwardPosition command bridge with TF obstacle integration
 """
 
 from __future__ import annotations
+import math
 import threading
 import time
 from typing import Iterable, List, Optional, Dict, Tuple
@@ -74,6 +75,7 @@ class JointStateCommandBridge(Node, BaseCommandBridgeABC):
         self._poses_lock = threading.Lock()
 
         self.kinematics_: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self.kinematics_kp_indices_: Dict[str, np.ndarray] = {}
         self._kin_last_recv_: Dict[str, rclpy.time.Time] = {}
 
         self._poses_subs = []
@@ -96,6 +98,7 @@ class JointStateCommandBridge(Node, BaseCommandBridgeABC):
                 sub = self.create_subscription(ObjectsKinematicsStamped, topic, cb, qos_profile_sensor_data)
                 self._kin_subs.append(sub)
                 self.kinematics_[topic] = (np.zeros((0, 3)), np.zeros((0, 3)), np.zeros((0, 3)))
+                self.kinematics_kp_indices_[topic] = np.zeros((0,), dtype=int)
                 try:
                     self._kin_last_recv_[topic] = rclpy.time.Time(seconds=0, nanoseconds=0)
                 except Exception:
@@ -108,6 +111,7 @@ class JointStateCommandBridge(Node, BaseCommandBridgeABC):
                 "pos": np.empty((0, 3), dtype=float),
                 "vel": np.empty((0, 3), dtype=float),
                 "acc": np.empty((0, 3), dtype=float),
+                "kp_idx": np.empty((0,), dtype=int),
             }
 
         self._executor: Optional[SingleThreadedExecutor] = None
@@ -172,25 +176,29 @@ class JointStateCommandBridge(Node, BaseCommandBridgeABC):
                 "pos": np.empty((total_kps, 3), dtype=float),
                 "vel": np.empty((total_kps, 3), dtype=float),
                 "acc": np.empty((total_kps, 3), dtype=float),
+                "kp_idx": np.empty((total_kps,), dtype=int),
             }
             self._kin_buffers[topic_name] = buf
 
         pos_buf = buf["pos"]
         vel_buf = buf["vel"]
         acc_buf = buf["acc"]
+        kp_idx_buf = buf["kp_idx"]
         k_valid = 0
 
         for obj in msg.objects:
             kps = getattr(obj, "keypoints_kinematics", None)
             if not kps:
                 continue
-            for kp in kps:
+            for kp_idx, kp in enumerate(kps):
                 pos_local = getattr(kp, "position", None)
                 if pos_local is None:
                     continue
                 px = float(getattr(pos_local, "x", 0.0))
                 py = float(getattr(pos_local, "y", 0.0))
                 pz = float(getattr(pos_local, "z", 0.0))
+                if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(pz)):
+                    continue
                 if px == 0.0 and py == 0.0 and pz == 0.0:
                     continue
 
@@ -211,6 +219,7 @@ class JointStateCommandBridge(Node, BaseCommandBridgeABC):
                 pos_buf[k_valid] = pw
                 vel_buf[k_valid] = vw
                 acc_buf[k_valid] = aw
+                kp_idx_buf[k_valid] = kp_idx
                 k_valid += 1
 
         with self._poses_lock:
@@ -220,9 +229,11 @@ class JointStateCommandBridge(Node, BaseCommandBridgeABC):
                     vel_buf[:k_valid].copy(),
                     acc_buf[:k_valid].copy(),
                 )
+                self.kinematics_kp_indices_[topic_name] = kp_idx_buf[:k_valid].copy()
             else:
                 z = np.zeros((0, 3), dtype=float)
                 self.kinematics_[topic_name] = (z, z.copy(), z.copy())
+                self.kinematics_kp_indices_[topic_name] = np.zeros((0,), dtype=int)
             self._kin_last_recv_[topic_name] = self.get_clock().now()
 
     def _get_transform_matrix_to_world(self, frame_id: str, stamp: Any) -> Optional[np.ndarray]:
@@ -309,6 +320,43 @@ class JointStateCommandBridge(Node, BaseCommandBridgeABC):
         else:
             z = np.zeros((0, 3), dtype=float)
             return (z, z.copy(), z.copy())
+
+    def getKeypointPositions(
+        self,
+        keypoint_index: int,
+        elapsed: Optional[float] = None,
+        max_age_sec: float = 0.5,
+    ) -> np.ndarray:
+        """Return finite (M, 3) world-frame positions for the exact skeleton keypoint slot."""
+        target_idx = int(keypoint_index)
+        if target_idx < 0:
+            return np.zeros((0, 3), dtype=float)
+
+        now = self.get_clock().now()
+        matches: List[np.ndarray] = []
+
+        with self._poses_lock:
+            for topic, triple in self.kinematics_.items():
+                last = self._kin_last_recv_.get(topic)
+                if last is None:
+                    continue
+                try:
+                    age_sec = float((now - last).nanoseconds) * 1e-9
+                except Exception:
+                    age_sec = float("inf")
+                if age_sec > float(max_age_sec):
+                    continue
+                p = triple[0]
+                kp_indices = self.kinematics_kp_indices_.get(topic)
+                if p.size == 0 or kp_indices is None or kp_indices.shape[0] != p.shape[0]:
+                    continue
+                mask = (kp_indices == target_idx) & np.all(np.isfinite(p), axis=1)
+                if np.any(mask):
+                    matches.append(p[mask].copy())
+
+        if matches:
+            return np.vstack(matches)
+        return np.zeros((0, 3), dtype=float)
 
     def switch_to_forward_position_controller_service(self, timeout_sec: float = 10.0) -> None:
         """Call /controller_manager/switch_controller to switch from trajectory controller to forward position controller."""

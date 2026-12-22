@@ -35,6 +35,7 @@ setup(
             'run_optimization_poly = cbf_python.optimization.run_optimization_poly:main',
             'run_optimization_gpr = cbf_python.optimization.run_optimization_gpr:main',
             'build_gpr_dataset = cbf_python.scripts.build_gpr_dataset:main',
+            'train_gpr_model = cbf_python.scripts.train_gpr_model:main',
             'run_optimization_obstructive = cbf_python.experiments.run_obstructive_test:main',
             'plot_metrics = cbf_python.scripts.plot_metrics:plot_comparison',
             'rebuild_dataset = cbf_python.scripts.rebuild_dataset:main',
@@ -44,6 +45,7 @@ setup(
             'record_blind_human = cbf_python.experiments.record_blind_human:main',
             'run_hri_validation = cbf_python.experiments.run_hri_validation:main',
             'hri_logger_node = cbf_python.experiments.hri_logger_node:main',
+            'test_station_detection = cbf_python.experiments.test_station_detection:main',
         ],
     },
 )

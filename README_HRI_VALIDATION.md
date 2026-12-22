@@ -11,7 +11,7 @@ The program evaluates two competing goals:
 2. **Nominal Productivity:** Avoiding unnecessary slowdowns when the operator works outside the robot's path.
 
 It is organized into three experiments:
-- **Experiment 1 — Offline "Blind Human" Replay (`exp1_blind_replay`):** Replays authentic human reaches (recorded while the robot was parked) against `optimal` (CBF ON) and `nominal` (CBF OFF) controllers. Eliminates human dodging bias and provides exact A/B repeatability.
+- **Experiment 1 — Offline "Blind Human" Replay (`exp1_blind_replay`):** Replays authentic human reaches (recorded while the robot was parked) against `optimal` (CBF-QP ON), `ssm` (ISO/TS 15066 velocity scaling only), and `nominal` (unfiltered baseline, offline only) controllers. Eliminates human dodging bias and provides exact A/B repeatability.
 - **Experiment 2 — Controlled Live Stress Tests (`exp2a`–`exp2d`):** Four scripted live scenarios isolating disjoint tracking, sweep-versus-reach crossings, shared-target intrusion, and sudden mid-reach redirection.
 - **Experiment 3 — Continuous 6-Station Asynchronous Collaboration (`exp3_stratified_live`):** A 4-minute continuous task where human and robot move asynchronously across six workbench stations (`P1`–`P6`) under a balanced, fixed-seed schedule (`30%` disjoint, `35%` crossing, `20%` opposing, `15%` shared target).
 
@@ -22,12 +22,13 @@ It is organized into three experiments:
 | File | Purpose |
 | --- | --- |
 | [config/hri_validation_program.yaml](config/hri_validation_program.yaml) | Station coordinates (`P1`–`P6`), controller overrides, tolerances, and experiment definitions. |
-| [cbf_python/utils/waypoint_task_manager.py](cbf_python/utils/waypoint_task_manager.py) | Stratified/scripted schedule generator, bumpless segment planner, ZED arrival detector, and CSV summary writer. |
+| [cbf_python/utils/waypoint_task_manager.py](cbf_python/utils/waypoint_task_manager.py) | Stratified/scripted schedule generator, tucked center via-point routing (`plan_station_segment`), strict left-hand arrival tracker (`LeftHandStationTracker`) with dwell and jump filtering, and CSV summary writer. |
 | [cbf_python/utils/hri_data_logger.py](cbf_python/utils/hri_data_logger.py) | `HriTopicPublisher` broadcasting `test_start`, `joint_target`, `joint_command`, `cbf_output`, `human_pos_keypoints`, `controller_status`, and episode/metadata JSON topics. |
-| [cbf_python/utils/operator_display.py](cbf_python/utils/operator_display.py) | Fullscreen operator cue display (`P1`–`P6` marker or black-on-white `RETREAT`) + printable marker generator. |
+| [cbf_python/utils/operator_display.py](cbf_python/utils/operator_display.py) | Fullscreen operator cue display (`P1`–`P6` markers, black-on-white `RETREAT`, and dark `NO STATION` idle screen) + printable marker generator. |
 | [cbf_python/scripts/generate_station_markers.py](cbf_python/scripts/generate_station_markers.py) | Generates print-ready `P1`–`P6` PNGs (`16 cm x 16 cm`, 300 DPI) and a 6-page A4 PDF. |
 | [cbf_python/experiments/hri_logger_node.py](cbf_python/experiments/hri_logger_node.py) | Standalone ROS 2 logger node subscribing to `/joint_states` and controller telemetry topics to write all CSV files. |
 | [cbf_python/experiments/verify_hri_preflight.py](cbf_python/experiments/verify_hri_preflight.py) | Pre-flight joint-limit, Pinocchio 3D collision check (42 trajectories), and optional read-only ROS 2 topic check. |
+| [cbf_python/experiments/test_station_detection.py](cbf_python/experiments/test_station_detection.py) | Read-only fullscreen station-detection test (no robot motion, no recording; strictly left-hand keypoint `index 7` with dwell + jump filtering). |
 | [cbf_python/experiments/record_blind_human.py](cbf_python/experiments/record_blind_human.py) | Records a non-yielding 6-station human skeleton CSV while the UR10e is parked/off. |
 | [cbf_python/experiments/run_hri_validation.py](cbf_python/experiments/run_hri_validation.py) | Main runner for Experiments 1, 2A–2D, and 3 (both `--sim` offline and live hardware). |
 
@@ -70,7 +71,9 @@ Tape `P1`–`P6` along the Sharework workbench (`table_0` / `rail_0`) facing the
 ### Fullscreen Operator Cue Monitor & `RETREAT` Phase
 When `run_hri_validation.py` runs (and `DISPLAY` is set), it opens an isolated fullscreen window showing **only** the operator's current cue:
 1. **Reach phase:** Displays the colored square marker image (`1`–`6`) matching the physical marker on the table.
-2. **Retreat phase:** Once the operator dwells within `0.15 m` of the target for `0.30 s` (plus `2.5 s` in `exp2c_intrusion`), the monitor switches to a bold black-on-white **`RETREAT`** screen until all tracked keypoints withdraw behind the workbench (`x >= human_retreat_x_m = 0.60 m` for `human_retreat_dwell_s = 0.30 s`), then immediately cues the next station.
+2. **Retreat phase:** Once the operator's **left hand keypoint** (`LEFT_WRIST`, ZED `BODY_18` index `7`) dwells within `human_arrival_radius_m` (`0.15 m`) of the target for `human_arrival_dwell_s` (`0.30 s`, plus `2.5 s` in `exp2c_intrusion`) without single-step tracking jumps exceeding `human_arrival_max_jump_m` (`0.35 m`), the monitor switches to a bold black-on-white **`RETREAT`** screen until all tracked keypoints withdraw behind the workbench (`x >= human_retreat_x_m = 0.60 m` for `human_retreat_dwell_s = 0.30 s`), then immediately cues the next station.
+   - *Safety controller note:* Only **station-arrival detection** is restricted to keypoint `7` (`LEFT_WRIST`). At the controller level, `BCFOptimalController` (`optimal`) and ISO/TS 15066 velocity scaling (`ssm`) continue to use **all** valid tracked human keypoints returned by `bridge.getObstacles()`.
+   - Configure these thresholds under `task_manager:` in [config/hri_validation_program.yaml](config/hri_validation_program.yaml) (`human_arrival_keypoint_index: 7`, `human_arrival_radius_m: 0.15`, `human_arrival_dwell_s: 0.30`, `human_arrival_max_jump_m: 0.35`).
 
 Useful display flags on `run_hri_validation.py`:
 - `--windowed-display`: Show the cue window in a `960×720` window instead of fullscreen.
@@ -79,10 +82,12 @@ Useful display flags on `run_hri_validation.py`:
 
 ---
 
-## 5. Mandatory Pre-Flight Verification
+## 5. Mandatory Pre-Flight & Preliminary Tests
+
+Run these checks in order before moving the physical UR10e.
 
 ### Step 5.1 — Offline Kinematics & Collision Check
-Verify all joint limits and all 42 `SegmentedJointTrap` transitions (`30` station pairs + `12` `HOME` transitions) clear `rail_0` (`z = 1.015 m`) and portal columns:
+Verify all joint limits and all 42 `SegmentedJointTrap` transitions (`30` station pairs + `12` `HOME` transitions, including tucked center via-point routing on wide cross-table sweeps) clear `rail_0` (`z = 1.015 m`), portal columns, and the operator-side guardrail (`max_x_guardrail_m = 0.45 m`):
 
 ```bash
 python -m cbf_python.experiments.verify_hri_preflight
@@ -99,7 +104,28 @@ python -m cbf_python.experiments.verify_hri_preflight --check-ros
 
 Verify both `/joint_states` and live human keypoints report `[PASS]`.
 
-### Step 5.3 — Offline Dry-Run (`--sim`)
+### Step 5.3 — Preliminary Fullscreen Station-Detection Test (No Robot Motion, No Recording)
+Use `test_station_detection.py` to verify physical station placement and ZED left-hand (`index 7`, `LEFT_WRIST`) tracking before running any robot experiment. It is strictly read-only:
+- **No robot motion:** never switches controllers, never calls `sendCommand()`, and never waits for `/joint_states` (the UR10e can stay parked or powered off).
+- **No recording:** never instantiates `HriTopicPublisher` and writes no CSV or log files to disk.
+- **Left-hand-only triggering:** monitors only keypoint `7` (`LEFT_WRIST`, preserving exact slot indices across dropped/NaN keypoints) so swinging legs, torso motion, or tracking blurs cannot fake-trigger a station. The display stays on a neutral **`NO STATION`** dark screen until the left hand dwells steadily within `human_arrival_radius_m` (`0.15 m`) for `human_arrival_dwell_s` (`0.30 s`) without single-step jumps above `human_arrival_max_jump_m` (`0.35 m`), then shows that station's marker image (`1`–`6`) fullscreen.
+
+```bash
+# Fullscreen live preliminary test (Ctrl+C or Esc/q in display window to exit)
+python -m cbf_python.experiments.test_station_detection
+
+# Windowed preview with custom thresholds
+python -m cbf_python.experiments.test_station_detection --windowed --radius 0.15 --dwell 0.30 --max-jump 0.35
+
+# Offline dry-run against a skeleton CSV (no ROS required)
+python -m cbf_python.experiments.test_station_detection --sim --no-display --duration 2.0
+```
+
+Available flags: `--config`, `--hz`, `--radius`, `--dwell`, `--max-jump`, `--keypoint-index`, `--windowed`, `--no-display`, `--sim`, `--csv`, `--world-frame`, and `--duration` (`0` = run until quit).
+
+> **Note:** If your live ZED node publishes `BODY_34`/`BODY_38` instead of `BODY_18`, override the left-hand index via `--keypoint-index <idx>` (or `task_manager.human_arrival_keypoint_index` in `config/hri_validation_program.yaml`).
+
+### Step 5.4 — Offline Dry-Run (`--sim`)
 Before moving the physical robot, verify any live experiment safely in Meshcat using `FakeCommandBridge`:
 
 ```bash
@@ -131,7 +157,7 @@ Leave Terminal 1 running across all experiments. Each time Terminal 2 starts a t
 #### Experiment 1 — Blind-Human Replay (Offline)
 
 1. **Park / power off the UR10e.** Start only the ZED 2 / RealSense tracking nodes.
-2. **Record non-yielding human motion (3 min):** The operator stands in front of the workbench and reaches smoothly to each cued station `P1`–`P6` printed in the terminal:
+2. **Record non-yielding human motion (3 min):** The operator stands in front of the workbench and reaches smoothly to each cued station `P1`–`P6` printed in the terminal (cues advance strictly when the **left hand keypoint**, index `7`, dwells steadily at the cued station without jumping `> 0.35 m`, with a `6.0 s` timeout fallback):
    ```bash
    python -m cbf_python.experiments.record_blind_human --duration 180 --seed 2026
    ```
@@ -153,7 +179,7 @@ Leave Terminal 1 running across all experiments. Each time Terminal 2 starts a t
 
 **Safety Requirements:**
 - Keep the physical **E-Stop** in the test supervisor's hand at all times.
-- Confirm UR10e Polyscope safety planes are active around `table_0` (`z = 0.895 m`), `rail_0` (`z = 1.015 m`), and columns (`y = ±1.06 m`), as `BCFOptimalController` currently enforces human CBFs and joint bounds without static table/column CBF planes.
+- Confirm UR10e Polyscope safety planes are active around `table_0` (`z = 0.895 m`), `rail_0` (`z = 1.015 m`), and columns (`y = ±1.06 m`), as `BCFOptimalController` currently enforces human CBFs and joint bounds without static table/column CBF planes. `run_hri_validation.py` also monitors and warns if `tool0` approaches the static envelope guardrails (`z >= 1.15 m`, `x <= 0.45 m`, `|y| <= 0.90 m`).
 - Never run `--controller nominal` on real hardware (the runner explicitly blocks it).
 
 Run each scenario (5 repeats ≈ 75–100 s):
@@ -196,18 +222,18 @@ python -m cbf_python.experiments.run_hri_validation --exp exp3_stratified_live -
 python -m cbf_python.experiments.run_hri_validation --exp exp3_stratified_live --controller ssm --duration 240 --seed 2026
 ```
 
-- Every time the operator's hand dwells within `0.15 m` of the cued station for `0.30 s`, the screen turns to **`RETREAT`**; once the operator steps back (`x >= 0.60 m` for `0.30 s`), the next station marker appears immediately.
+- Every time the operator's **left hand keypoint** (`index 7`, `LEFT_WRIST`) dwells steadily within `0.15 m` of the cued station for `0.30 s` (with tracking jumps `> 0.35 m` resetting dwell), the screen turns to **`RETREAT`**; once all tracked keypoints withdraw behind the workbench (`x >= 0.60 m` for `0.30 s`), the next station marker appears immediately.
 - If you compare multiple parameter sets, keep `--seed 2026` identical across runs.
 
 ---
 
 ### Changing Controller Parameter File & Rank
 
-By default, `config/hri_validation_program.yaml` loads **`params_csv/best_trials_capsule_no_tube.csv`** with **`rank: 1`**. You can switch parameter files, ranks, or Optuna trial numbers in two ways:
+By default, `config/hri_validation_program.yaml` loads **`params_csv/best_trials_capsule_no_tube.csv`** with **`rank: 10`**. You can switch parameter files, ranks, or Optuna trial numbers in two ways:
 
 1. **Via CLI flags (recommended during a test session — no YAML edits required):**
    ```bash
-   # Use the default file (best_trials_capsule_no_tube.csv) with rank 2 instead of rank 1
+   # Use the default file (best_trials_capsule_no_tube.csv) with rank 2 instead of rank 10
    python -m cbf_python.experiments.run_hri_validation --exp exp3_stratified_live --rank 2
 
    # Switch to a different parameter CSV file and pick rank 3
@@ -225,7 +251,7 @@ By default, `config/hri_validation_program.yaml` loads **`params_csv/best_trials
    controller:
      load_from_csv: true
      params_filename: "params_csv/best_trials_capsule_no_tube.csv"
-     rank: 1
+     rank: 10
      # Or comment out `rank` and select by Optuna trial number:
      # trial_number: 8375
    ```

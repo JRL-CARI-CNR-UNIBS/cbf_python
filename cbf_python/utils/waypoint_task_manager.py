@@ -24,9 +24,10 @@ How it works
    and switches the robot to the next target only once settled (`trajectory_time
    >= T_nom`, joint position error <= tol, velocity norm <= tol) or if a
    3.0 s stall / shared-goal yield timeout occurs.
-4. Detects human arrival automatically when any finite 3D skeleton keypoint
-   remains within `human_arrival_radius_m` of the cued station `P_h` for
-   `human_arrival_dwell_s` seconds.
+4. Detects human arrival automatically when strictly the left hand keypoint
+   (ZED BODY_18 LEFT_WRIST, index 7) remains within `human_arrival_radius_m`
+   of the cued station `P_h` for `human_arrival_dwell_s` seconds without
+   exceeding `human_arrival_max_jump_m` between updates.
 
 How to use it
 -------------
@@ -59,6 +60,9 @@ import numpy as np
 
 from cbf_python.trajectory.joint_interpolator import SegmentedJointTrap
 
+
+# Canonical ZED BODY_18 LEFT_WRIST index used for strict left-hand arrival detection.
+DEFAULT_LEFT_HAND_KEYPOINT_INDEX = 7
 
 # Canonical column order for per-episode summary CSVs written by hri_logger_node
 # or save_episodes_csv().
@@ -137,6 +141,138 @@ def plan_station_segment(
     return planner, max(t_nom, 1e-3)
 
 
+def extract_keypoint_positions(
+    obs_pos: Optional[np.ndarray],
+    keypoint_index: int = DEFAULT_LEFT_HAND_KEYPOINT_INDEX,
+) -> np.ndarray:
+    """Return finite (1, 3) position for exact keypoint_index, or empty (0, 3)."""
+    idx = int(keypoint_index)
+    if obs_pos is None or idx < 0:
+        return np.zeros((0, 3), dtype=float)
+    arr = np.asarray(obs_pos, dtype=float)
+    if arr.ndim != 2 or arr.shape[1] != 3 or idx >= arr.shape[0]:
+        return np.zeros((0, 3), dtype=float)
+    pt = arr[idx : idx + 1]
+    if not np.all(np.isfinite(pt)):
+        return np.zeros((0, 3), dtype=float)
+    return pt.copy()
+
+
+def _finite_points(pts: Optional[np.ndarray]) -> np.ndarray:
+    """Normalize an optional point array to finite shape (M, 3)."""
+    if pts is None:
+        return np.zeros((0, 3), dtype=float)
+    arr = np.asarray(pts, dtype=float)
+    if arr.size == 0:
+        return np.zeros((0, 3), dtype=float)
+    arr = arr.reshape(-1, 3)
+    mask = np.all(np.isfinite(arr), axis=1)
+    return arr[mask] if np.any(mask) else np.zeros((0, 3), dtype=float)
+
+
+class LeftHandStationTracker:
+    """Detects which workbench station the operator's left hand is dwelling on.
+
+    Enforces:
+      - Left-hand keypoint positions only (caller supplies filtered LEFT_WRIST points).
+      - Continuous dwell within `arrival_radius_m` for `arrival_dwell_s`.
+      - Single-step jump rejection (`max_jump_m`) to ignore ZED blurs and teleport spikes.
+    """
+
+    def __init__(
+        self,
+        stations: Dict[str, Station],
+        *,
+        arrival_radius_m: float = 0.15,
+        arrival_dwell_s: float = 0.30,
+        max_jump_m: float = 0.35,
+    ) -> None:
+        self.stations = dict(stations)
+        self._station_items: List[Tuple[str, np.ndarray]] = [
+            (name, np.asarray(st.xyz, dtype=float))
+            for name, st in sorted(self.stations.items())
+        ]
+        self.arrival_radius_m = float(arrival_radius_m)
+        self.arrival_dwell_s = float(arrival_dwell_s)
+        self.max_jump_m = float(max_jump_m)
+
+        self._active_station: Optional[str] = None
+        self._candidate_station: Optional[str] = None
+        self._dwell_s: float = 0.0
+        self._last_hand_pos: Optional[np.ndarray] = None
+
+    @property
+    def active_station(self) -> Optional[str]:
+        return self._active_station
+
+    @property
+    def candidate_station(self) -> Optional[str]:
+        return self._candidate_station
+
+    @property
+    def dwell_s(self) -> float:
+        return self._dwell_s
+
+    def reset(self) -> None:
+        self._active_station = None
+        self._candidate_station = None
+        self._dwell_s = 0.0
+        self._last_hand_pos = None
+
+    def update(
+        self,
+        dt: float,
+        left_hand_pts: Optional[np.ndarray],
+    ) -> Tuple[Optional[str], Optional[str], float, float]:
+        """Advance tracker using only finite left-hand keypoints.
+
+        Returns (active_station, nearest_station, min_dist_m, dwell_s).
+        """
+        pts = _finite_points(left_hand_pts)
+        if pts.shape[0] == 0 or not self._station_items:
+            self.reset()
+            return None, None, math.inf, 0.0
+
+        nearest_station: Optional[str] = None
+        min_dist = math.inf
+        closest_hand_pt: Optional[np.ndarray] = None
+
+        for st_name, st_xyz in self._station_items:
+            dists = np.linalg.norm(pts - st_xyz[None, :], axis=1)
+            best_i = int(np.argmin(dists))
+            d_val = float(dists[best_i])
+            if d_val < min_dist:
+                min_dist = d_val
+                nearest_station = st_name
+                closest_hand_pt = pts[best_i]
+
+        assert closest_hand_pt is not None
+        jumped = False
+        if self._last_hand_pos is not None and self.max_jump_m > 0.0:
+            if float(np.linalg.norm(closest_hand_pt - self._last_hand_pos)) > self.max_jump_m:
+                jumped = True
+
+        self._last_hand_pos = closest_hand_pt.copy()
+
+        if nearest_station is not None and min_dist <= self.arrival_radius_m:
+            if jumped or nearest_station != self._candidate_station:
+                self._candidate_station = nearest_station
+                self._dwell_s = 0.0
+                if self.arrival_dwell_s > 0.0:
+                    self._active_station = None
+            else:
+                self._dwell_s += max(0.0, float(dt))
+
+            if self._dwell_s >= self.arrival_dwell_s:
+                self._active_station = nearest_station
+        else:
+            self._candidate_station = None
+            self._dwell_s = 0.0
+            self._active_station = None
+
+        return self._active_station, nearest_station, float(min_dist), float(self._dwell_s)
+
+
 class WaypointTaskManager:
     """Manages robot/human station schedules, segment replanning, and episode logging."""
 
@@ -167,6 +303,10 @@ class WaypointTaskManager:
         # Settlement, human-arrival, retreat, and stall/yield thresholds from YAML
         self.robot_pos_tol = float(tm_cfg.get("robot_goal_pos_tol_rad", 0.02))
         self.robot_vel_tol = float(tm_cfg.get("robot_goal_vel_tol_rad_s", 0.05))
+        self.human_arrival_kp_idx = int(
+            tm_cfg.get("human_arrival_keypoint_index", DEFAULT_LEFT_HAND_KEYPOINT_INDEX)
+        )
+        self.human_arrival_max_jump_m = float(tm_cfg.get("human_arrival_max_jump_m", 0.35))
         self.human_arr_rad = float(tm_cfg.get("human_arrival_radius_m", 0.15))
         self.human_arr_dwell = float(tm_cfg.get("human_arrival_dwell_s", 0.30))
         self.human_retreat_x = float(tm_cfg.get("human_retreat_x_m", 0.60))
@@ -200,6 +340,7 @@ class WaypointTaskManager:
         self._retreat_dwell_s = 0.0
         self._human_hold_s = 0.0
         self._stall_timer_s = 0.0
+        self._last_hand_pos: Optional[np.ndarray] = None
 
         # Active single-segment joint trajectory and its nominal duration
         self.planner: Optional[SegmentedJointTrap] = None
@@ -254,6 +395,7 @@ class WaypointTaskManager:
         self.human_phase = "REACH"
         self._human_dwell_s = 0.0
         self._retreat_dwell_s = 0.0
+        self._last_hand_pos = None
         self.planner, self.T_nom = self.plan_segment(q_current, self.stations[self.r_goal].q_rad)
         self._reset_episode_accumulators()
         cue_msg = self.format_human_cue()
@@ -440,6 +582,7 @@ class WaypointTaskManager:
         h_min_step: float,
         slack: np.ndarray,
         unfeasible_status: str,
+        human_hand_pos: Optional[np.ndarray] = None,
     ) -> Tuple[bool, Optional[str], Optional[Dict[str, Any]]]:
         """Update episode metrics, human arrival, and robot segment completion.
 
@@ -467,6 +610,7 @@ class WaypointTaskManager:
                 self.human_phase = "REACH"
                 self._human_dwell_s = 0.0
                 self._retreat_dwell_s = 0.0
+                self._last_hand_pos = None
                 self.h_goal = str(self.exp_cfg.get("human_redirect", "P3"))
                 human_cue = f"[REDIRECTION TRIGGER y={ee_pos[1]:+.2f}m] " + self.format_human_cue()
 
@@ -480,24 +624,43 @@ class WaypointTaskManager:
 
         if self.human_phase == "REACH":
             h_xyz = self.stations[self.h_goal].xyz
+            if human_hand_pos is not None:
+                hand_pts = _finite_points(human_hand_pos)
+            else:
+                hand_pts = extract_keypoint_positions(obs_pos, self.human_arrival_kp_idx)
+
             human_at_goal = False
-            if valid_pts.shape[0] > 0:
-                dists = np.linalg.norm(valid_pts - h_xyz[None, :], axis=1)
-                if float(np.min(dists)) <= self.human_arr_rad:
+            jumped = False
+            if hand_pts.shape[0] > 0:
+                dists = np.linalg.norm(hand_pts - h_xyz[None, :], axis=1)
+                best_i = int(np.argmin(dists))
+                closest_hand = hand_pts[best_i]
+                if self._last_hand_pos is not None and self.human_arrival_max_jump_m > 0.0:
+                    if float(np.linalg.norm(closest_hand - self._last_hand_pos)) > self.human_arrival_max_jump_m:
+                        jumped = True
+                self._last_hand_pos = closest_hand.copy()
+                if float(dists[best_i]) <= self.human_arr_rad:
                     human_at_goal = True
+            else:
+                self._last_hand_pos = None
 
             if human_at_goal:
-                self._human_dwell_s += dt
+                if jumped:
+                    self._human_dwell_s = 0.0
+                else:
+                    self._human_dwell_s += dt
                 # Exp 2C intentionally adds a 2.5 s hold on the shared target before withdrawing
                 hold_req = float(self.exp_cfg.get("human_hold_s", 0.0)) if self.experiment_name == "exp2c_intrusion" else 0.0
                 if self._human_dwell_s >= self.human_arr_dwell + hold_req:
                     self._human_dwell_s = 0.0
                     self._retreat_dwell_s = 0.0
+                    self._last_hand_pos = None
                     self.human_phase = "RETREAT"
                     human_cue = self.format_retreat_cue()
             else:
                 self._human_dwell_s = 0.0
         else:
+            self._last_hand_pos = None
             # RETREAT phase: wait until all tracked keypoints withdraw behind human_retreat_x (x >= threshold)
             human_retreated = (valid_pts.shape[0] == 0) or (
                 float(np.min(valid_pts[:, 0])) >= self.human_retreat_x

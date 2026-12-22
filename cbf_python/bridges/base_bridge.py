@@ -45,6 +45,24 @@ class BaseCommandBridgeABC(ABC):
         """Return (pos[N,3], vel[N,3], acc[N,3]) obstacle kinematic states."""
         pass
 
+    def getKeypointPositions(
+        self,
+        keypoint_index: int,
+        elapsed: Optional[float] = None,
+        max_age_sec: float = 0.5,
+    ) -> np.ndarray:
+        """Return finite (M, 3) world-frame positions for the requested skeleton keypoint index."""
+        idx = int(keypoint_index)
+        if idx < 0:
+            return np.zeros((0, 3), dtype=float)
+        pos, _, _ = self.getObstacles(elapsed=0.0 if elapsed is None else elapsed, max_age_sec=max_age_sec)
+        if pos is None or pos.ndim != 2 or pos.shape[1] != 3 or idx >= pos.shape[0]:
+            return np.zeros((0, 3), dtype=float)
+        pt = np.asarray(pos[idx : idx + 1], dtype=float)
+        if not np.all(np.isfinite(pt)):
+            return np.zeros((0, 3), dtype=float)
+        return pt.copy()
+
     def sendCommand(self, q: np.ndarray | Iterable[float]) -> None:
         """Dispatch joint command vector after safety threshold validation.
 

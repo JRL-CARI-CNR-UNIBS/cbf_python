@@ -3,8 +3,8 @@
 # ==============================================================================
 
 database:
-  use_sqlite: false
-  sqlite_path: "optuna_gpr_grid.db"
+  use_sqlite: true
+  sqlite_path: "dbs/revised_gpr_dataset.db"
   url: "postgresql+psycopg2://optuna:optuna_pw@192.169.1.16:5432/optuna_db"
   study_prefix: "gpr_slice_vrel"
 

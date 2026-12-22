@@ -396,6 +396,7 @@ def main() -> None:
 
             # 7a. Read current human skeleton keypoints and nominal trajectory point
             obs_pos, obs_vel, obs_acc = bridge.getObstacles(elapsed=t)
+            hand_pos = bridge.getKeypointPositions(task_mgr.human_arrival_kp_idx, elapsed=t)
             nom_q, nom_dq, nom_ddq = planner.getMotionLaw(ctrl.trajectory_time)
 
             # 7b. Solve CBF-QP (optimal), ISO/TS 15066 velocity scaling (ssm), or unfiltered nominal baseline
@@ -493,6 +494,7 @@ def main() -> None:
                 dq=out["dq"],
                 ee_pos=ee_pos,
                 obs_pos=obs_pos,
+                human_hand_pos=hand_pos,
                 trajectory_time=float(out["trajectory_time"]),
                 scaling=float(out["Dtrajectory_time"]),
                 h_min_step=h_true,

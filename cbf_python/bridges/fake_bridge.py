@@ -100,6 +100,24 @@ class FakeCommandBridge(BaseCommandBridgeABC):
 
         return pos, vel, acc
 
+    def getKeypointPositions(
+        self,
+        keypoint_index: int,
+        elapsed: Optional[float] = None,
+        max_age_sec: float = 0.5,
+    ) -> np.ndarray:
+        """Return finite (1, 3) world-frame position for keypoint_index, or empty (0, 3)."""
+        idx = int(keypoint_index)
+        if idx < 0:
+            return np.zeros((0, 3), dtype=float)
+        pos, _, _ = self.getObstacles(elapsed=elapsed, max_age_sec=max_age_sec)
+        if pos is None or pos.ndim != 2 or pos.shape[1] != 3 or idx >= pos.shape[0]:
+            return np.zeros((0, 3), dtype=float)
+        pt = np.asarray(pos[idx : idx + 1], dtype=float)
+        if not np.all(np.isfinite(pt)):
+            return np.zeros((0, 3), dtype=float)
+        return pt.copy()
+
     def reset_time(self) -> None:
         """Reset the internal time origin."""
         self._t0 = time.monotonic()
