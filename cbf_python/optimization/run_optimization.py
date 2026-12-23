@@ -21,7 +21,13 @@ from cbf_python.controllers.base_optimal_controller import BCFOptimalController,
 from cbf_python.trajectory.joint_interpolator import SegmentedJointTrap
 from cbf_python.utils.config_loader import load_yaml, populate_controller_config, resolve_path
 from cbf_python.utils.metrics import compute_dynamic_risk_index
-from cbf_python.utils.optimization_helpers import run_episode_with_timeout, save_data_multiobj
+from cbf_python.utils.optimization_helpers import (
+    compute_closed_loop_settling,
+    lambda_pos_from_tau_exact,
+    max_overdamped_lambda_acc,
+    run_episode_with_timeout,
+    save_data_multiobj,
+)
 from cbf_python.utils.simulation_helpers import (
     HOME,
     UR10E_JOINTS,
@@ -36,7 +42,7 @@ def run_episode(
     duration: float = 60.0,
     scaling_threshold: float = 0.5,
 ) -> Tuple[
-    float, float, float, float, float, float, float, float, float, float, int, float, float, float, float, float, int
+    float, float, float, float, float, float, float, float, float, float, int, float, float, float, float, float, int, int
 ]:
     """
     Execute a single simulation trial for multi-objective parameter optimization.
@@ -96,6 +102,7 @@ def run_episode(
     intrusion_steps = 0
     sum_intrusion_penetration = 0.0
     unfeasible_count = 0
+    recovering_steps = 0
     nsteps = 0
     sum_scale = 0.0
     trajectory_error_sum = 0.0
@@ -217,9 +224,11 @@ def run_episode(
             dot_e_prev = dot_e.copy()
             u_prev = ddq.copy()
 
-            # 5. Solver Feasibility & Soft-Tube Slack
+            # 5. Solver Feasibility, Recovery Steps & Soft-Tube Slack
             if out["unfeasible_cnt"] == "UNFEASIBLE":
                 unfeasible_count += 1
+            elif out["unfeasible_cnt"] == "RECOVERING":
+                recovering_steps += 1
 
             if cfg.use_soft_tube and "slack" in out and out["slack"] is not None:
                 slack_mag = float(np.max(np.abs(out["slack"])))
@@ -230,7 +239,7 @@ def run_episode(
         except Exception as err:
             # Fallback on numerical failure or integration divergence
             return (
-                10.0, 0.0, 1e4, 10.0, 1.0, -10.0, 1e4, 10.0, 10.0, 10.0, 1000, 10.0, 0.0, 10.0, 10.0, 1.0, 0
+                10.0, 0.0, 1e4, 10.0, 1.0, -10.0, 1e4, 10.0, 10.0, 10.0, 1000, 10.0, 0.0, 10.0, 10.0, 1.0, 0, 1000
             )
 
         t += cfg.Tc
@@ -281,6 +290,7 @@ def run_episode(
         mean_intrusion_penetration,
         intrusion_viol_rate,
         intrusion_steps,
+        recovering_steps,
     )
 
 
@@ -304,20 +314,38 @@ def make_objective(opt_cfg: dict):
         populate_controller_config(cfg, {**base_defaults, **ctrl_overrides})
         cfg.Tc = Tc
 
-        p_range = [float(x) for x in ranges.get("lambda_pos", [100.0, 100000.0])]
-        v_range = [float(x) for x in ranges.get("lambda_vel", [0.01, 100.0])]
-        a_range = [float(x) for x in ranges.get("lambda_acc", [1e-11, 1e-4])]
-        s_range = [float(x) for x in ranges.get("lambda_scaling", [5.0, 500.0])]
+        # Fix lambda_vel = 1.0 to remove scale-invariance redundancy, and sample
+        # exact overdamped settling time tau_exact + acc_ratio to guarantee fast,
+        # non-oscillatory station convergence by construction.
+        tau_range = [float(x) for x in ranges.get("tau_exact", [0.1, 2.5])]
+        acc_ratio_range = [float(x) for x in ranges.get("acc_ratio", [1.0e-7, 0.95])]
+        s_range = [float(x) for x in ranges.get("lambda_scaling", [0.05, 500.0])]
         g_range = [float(x) for x in ranges.get("gamma", [0.5, 15.0])]
 
-        cfg.lambda_pos = trial.suggest_float("lambda_pos", p_range[0], p_range[1], log=True)
-        cfg.lambda_vel = trial.suggest_float("lambda_vel", v_range[0], v_range[1], log=True)
-        cfg.lambda_acc = trial.suggest_float("lambda_acc", a_range[0], a_range[1], log=True)
+        cfg.lambda_vel = float(ranges.get("lambda_vel_fixed", 1.0))
+        tau_target = trial.suggest_float("tau_exact", tau_range[0], tau_range[1], log=True)
+        c_max_acc = max_overdamped_lambda_acc(tau_target, cfg.lambda_vel, Tc)
+        acc_ratio_hi = min(0.99, acc_ratio_range[1])
+        acc_ratio_lo = min(acc_ratio_hi * 0.1, acc_ratio_range[0]) if acc_ratio_range[0] >= acc_ratio_hi else acc_ratio_range[0]
+        acc_ratio = trial.suggest_float("acc_ratio", acc_ratio_lo, acc_ratio_hi, log=True)
+
+        cfg.lambda_acc = float(acc_ratio * c_max_acc)
+        cfg.lambda_pos = lambda_pos_from_tau_exact(tau_target, cfg.lambda_vel, cfg.lambda_acc, Tc)
         cfg.lambda_scaling = trial.suggest_float("lambda_scaling", s_range[0], s_range[1], log=True)
         cfg.gamma = trial.suggest_float("gamma", g_range[0], g_range[1], log=True)
 
+        tau_exact_s, is_osc, damping_zeta = compute_closed_loop_settling(
+            cfg.lambda_pos, cfg.lambda_vel, cfg.lambda_acc, Tc
+        )
+        trial.set_user_attr("lambda_pos", float(cfg.lambda_pos))
+        trial.set_user_attr("lambda_vel", float(cfg.lambda_vel))
+        trial.set_user_attr("lambda_acc", float(cfg.lambda_acc))
+        trial.set_user_attr("tau_exact_s", float(tau_exact_s))
+        trial.set_user_attr("is_oscillatory", bool(is_osc))
+        trial.set_user_attr("damping_zeta", float(damping_zeta))
+
         if cfg.use_soft_tube and "lambda_tube" in ranges:
-            t_range = [float(x) for x in ranges.get("lambda_tube", [1.0e3, 1.0e7])]
+            t_range = [float(x) for x in ranges.get("lambda_tube", [1.0e2, 1.0e6])]
             cfg.lambda_tube = trial.suggest_float("lambda_tube", t_range[0], t_range[1], log=True)
 
         cfg.delta_q_max[0:2] = np.deg2rad(np.array([1, 1], dtype=np.float64) * delta)
@@ -343,9 +371,11 @@ def make_objective(opt_cfg: dict):
                 mean_intrusion_penetration,
                 intrusion_viol_rate,
                 intrusion_steps,
+                recovering_steps,
             ) = run_episode_with_timeout(
                 run_episode, cfg=cfg, duration=duration, timeout=timeout
             )
+            non_feasible_steps = int(unfeasible_count + recovering_steps)
             trial.set_user_attr("violation_rate", viol_rate)
             trial.set_user_attr("min_s_index", worst_s_index)
             trial.set_user_attr("peak_penetration_cm", float(peak_penetration * 100.0))
@@ -356,6 +386,8 @@ def make_objective(opt_cfg: dict):
             trial.set_user_attr("mean_osc", float(mean_osc))
             trial.set_user_attr("joint_traj_err_rad", float(mean_traj_err))
             trial.set_user_attr("cartesian_error_mean_m", float(mean_cart_err))
+            trial.set_user_attr("recovering_steps", int(recovering_steps))
+            trial.set_user_attr("non_feasible_steps", non_feasible_steps)
             if cfg.use_soft_tube:
                 trial.set_user_attr("max_slack", float(max_slack))
                 trial.set_user_attr("mean_slack", float(mean_slack))
@@ -363,10 +395,10 @@ def make_objective(opt_cfg: dict):
                 trial.set_user_attr("unfeasible_count", int(unfeasible_count))
             trial.set_user_attr("lap_count", float(lap_count))
         except TimeoutError:
-            return (10.0, 0.0, 10.0, 10.0, 1000.0) if not cfg.use_soft_tube else (10.0, 0.0, 10.0, 10.0)
+            return (10.0, 0.0, 10.0, 10.0, 2000.0) if not cfg.use_soft_tube else (10.0, 0.0, 10.0, 10.0)
         except Exception:
             # Prevent unexpected worker termination or process errors from aborting the entire study
-            return (10.0, 0.0, 10.0, 10.0, 1000.0) if not cfg.use_soft_tube else (10.0, 0.0, 10.0, 10.0)
+            return (10.0, 0.0, 10.0, 10.0, 2000.0) if not cfg.use_soft_tube else (10.0, 0.0, 10.0, 10.0)
 
         if not cfg.use_soft_tube:
             return (
@@ -374,7 +406,7 @@ def make_objective(opt_cfg: dict):
                 mean_scale,
                 normalized_jerk,
                 mean_cart_err,
-                float(unfeasible_count),
+                float(non_feasible_steps),
             )
         else:
             return (

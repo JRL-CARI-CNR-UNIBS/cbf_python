@@ -290,7 +290,13 @@ def main() -> None:
             bridge.shutdown()
             sys.exit(1)
         q_start = bridge.getPositions()
-        bridge.switch_to_forward_position_controller_service()
+        try:
+            bridge.switch_to_forward_position_controller_service()
+        except Exception:
+            bridge.shutdown()
+            if rclpy.ok():
+                rclpy.shutdown()
+            raise
     else:
         # Offline simulation: replay recorded human skeleton CSV via FakeCommandBridge
         fake_cfg = bridge_config.get("fake_bridge", {})
@@ -350,12 +356,13 @@ def main() -> None:
         viz.initViewer(open=True)
         viz.loadViewerModel()
         viz_daemon = VisualizationDaemon(viz=viz, refresh_hz=60.0)
-        viz_daemon.publish_stations(stations)
+        viz_daemon.publish_stations(stations, target_box_half_extents=task_mgr.human_arr_tol_xyz)
 
     op_display = OperatorCueDisplay(
         station_names=sorted(stations.keys()),
         enabled=(not args.no_operator_display),
         fullscreen=(not args.windowed_display),
+        initial_cue="NONE",
     )
 
     # --- 6. Move Robot Safely to HOME and Initialize First Segment ---
@@ -504,7 +511,7 @@ def main() -> None:
 
             if human_cue:
                 print(human_cue)
-                op_display.set_cue(task_mgr.current_display_cue())
+            op_display.set_cue(task_mgr.current_display_cue())
 
             if switched:
                 pub.publish_episode(ep_row)

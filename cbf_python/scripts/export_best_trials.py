@@ -16,24 +16,28 @@ import numpy as np
 import optuna
 import pandas as pd
 
+from cbf_python.utils.config_loader import load_yaml, resolve_path
+from cbf_python.utils.optimization_helpers import compute_closed_loop_settling
+
 
 # ==============================================================================
-# CONFIGURATION CONSTANTS (Modify these as needed)
+# FALLBACK DEFAULTS (overridden by config/export_best_trials.yaml and CLI flags)
 # ==============================================================================
+DEFAULT_CONFIG_FILE: str = "export_best_trials.yaml"
+
 # Path to SQLite database file or SQLAlchemy connection URL:
-DB_PATH: str = "dbs/optimal_controller_opt_result.db"
+DB_PATH: str = "dbs/params_optimal_no_soft_tube.db"
 
-# Optuna study name to load (set to None to automatically pick the latest study in DB):
-STUDY_NAME: Optional[str] = "params_optimal_20261101-001040"
+# Optuna study name to load (set to None to automatically pick the study with most trials):
+STUDY_NAME: Optional[str] = None
 
 # Output destination CSV file path in the params directory:
-OUTPUT_CSV_PATH: str = "params_csv/best_10_trials.csv"
+OUTPUT_CSV_PATH: str = "params_csv/best_trials_capsule_fast_settle.csv"
 
 # Number of top trials to extract and save:
 TOP_N: int = 10
 
 # Objective weights for the multi-criteria weighted sum ranking:
-# Can be specified as a dictionary matching metric names or as a list in objective order:
 #   1. Safety penetration (minimize): weight 3.0
 #   2. Velocity scaling (maximize):    weight 1.5
 #   3. Smoothness / Jerk (minimize):  weight 1.0
@@ -67,8 +71,41 @@ def resolve_storage_url(db_path: str) -> str:
     """Ensure db_path is formatted as a valid SQLAlchemy storage URL."""
     if "://" in db_path:
         return db_path
-    p = Path(db_path).resolve()
+    p = resolve_path(db_path)
     return f"sqlite:///{p}"
+
+
+def load_export_config(config_file: str = DEFAULT_CONFIG_FILE) -> Dict[str, Any]:
+    """Load export_best_trials parameters from YAML and normalize keys."""
+    cfg = load_yaml(config_file) or {}
+    in_cfg = cfg.get("input", {}) or {}
+    out_cfg = cfg.get("output", {}) or {}
+    ctrl_cfg = cfg.get("controller", {}) or {}
+    filt_cfg = cfg.get("filters", {}) or {}
+    weights_cfg = cfg.get("weights", WEIGHTS)
+
+    raw_study = in_cfg.get("study_name", STUDY_NAME)
+    study_name = str(raw_study) if (raw_study is not None and str(raw_study).strip() != "") else None
+
+    raw_max_tau = filt_cfg.get("max_tau", None)
+    raw_max_pen = filt_cfg.get("max_pen", None)
+    raw_max_unf = filt_cfg.get("max_unfeasible", None)
+
+    return {
+        "db_path": str(in_cfg.get("db_path", DB_PATH)),
+        "study_name": study_name,
+        "output_csv": str(out_cfg.get("csv_path", OUTPUT_CSV_PATH)),
+        "top_n": int(out_cfg.get("top_n", TOP_N)),
+        "sort_by": str(out_cfg.get("sort_by", "utility")),
+        "tc": float(ctrl_cfg.get("Tc", 0.002)),
+        "filter_fallbacks": bool(filt_cfg.get("filter_fallbacks", FILTER_FALLBACK_TRIALS)),
+        "fallback_threshold": float(filt_cfg.get("fallback_penalty_threshold", FALLBACK_PENALTY_THRESHOLD)),
+        "max_tau": float(raw_max_tau) if raw_max_tau is not None else None,
+        "no_osc": bool(filt_cfg.get("no_osc", False)),
+        "max_pen": float(raw_max_pen) if raw_max_pen is not None else None,
+        "max_unfeasible": float(raw_max_unf) if raw_max_unf is not None else None,
+        "weights": weights_cfg,
+    }
 
 
 def match_weight(metric_name: str, weights: Union[Dict[str, float], List[float]], idx: int) -> float:
@@ -106,8 +143,14 @@ def export_best_trials(
     weights: Union[Dict[str, float], List[float]] = WEIGHTS,
     filter_fallbacks: bool = FILTER_FALLBACK_TRIALS,
     fallback_threshold: float = FALLBACK_PENALTY_THRESHOLD,
+    tc: float = 0.002,
+    max_tau: Optional[float] = None,
+    no_osc: bool = False,
+    max_pen: Optional[float] = None,
+    max_unfeasible: Optional[float] = None,
+    sort_by: str = "utility",
 ) -> pd.DataFrame:
-    """Load study, normalize metrics to [0, 1], rank by weighted sum, and save to CSV."""
+    """Load study, normalize metrics to [0, 1], optionally filter/sort by tau_exact_s, and save to CSV."""
     storage_url = resolve_storage_url(db_path)
     print(f"Connecting to database: {storage_url}")
 
@@ -174,8 +217,11 @@ def export_best_trials(
         valid_mask = pd.Series(True, index=df_complete.index)
         for col, is_min in zip(obj_cols, is_minimize_list):
             if is_min:
-                threshold = 900.0 if ("jerk" in col.lower() or "unfeasible" in col.lower()) else fallback_threshold
-                valid_mask &= (df_complete[col] < threshold)
+                if "unfeasible" in col.lower() and max_unfeasible is not None:
+                    threshold = float(max_unfeasible) + 1e-9
+                else:
+                    threshold = 900.0 if ("jerk" in col.lower() or "unfeasible" in col.lower()) else fallback_threshold
+                valid_mask &= (df_complete[col] <= threshold) if ("unfeasible" in col.lower() and max_unfeasible is not None) else (df_complete[col] < threshold)
             else:
                 valid_mask &= (df_complete[col] > 0.05)
         df_valid = df_complete[valid_mask].copy()
@@ -185,7 +231,32 @@ def export_best_trials(
     if df_valid.empty:
         df_valid = df_complete.copy()
 
-    # 4. Perform 0-1 Normalization (Utility Mapping)
+    # Ensure derived QP weights from tau_exact/lambda_vel=1.0 studies are mirrored into params_*
+    for name in ("lambda_pos", "lambda_vel", "lambda_acc"):
+        p_col = f"params_{name}"
+        u_col = f"user_attrs_{name}"
+        if p_col not in df_valid.columns and u_col in df_valid.columns:
+            df_valid[p_col] = df_valid[u_col]
+
+    # Compute exact discrete closed-loop settling time, oscillation flag, and damping ratio
+    if all(c in df_valid.columns for c in ("params_lambda_pos", "params_lambda_vel", "params_lambda_acc")):
+        settling_stats = [
+            compute_closed_loop_settling(lp, lv, la, Tc=tc)
+            for lp, lv, la in zip(
+                df_valid["params_lambda_pos"].to_numpy(dtype=float),
+                df_valid["params_lambda_vel"].to_numpy(dtype=float),
+                df_valid["params_lambda_acc"].to_numpy(dtype=float),
+            )
+        ]
+        df_valid["tau_exact_s"] = [s[0] for s in settling_stats]
+        df_valid["is_oscillatory"] = [s[1] for s in settling_stats]
+        df_valid["damping_zeta"] = [s[2] for s in settling_stats]
+    else:
+        df_valid["tau_exact_s"] = np.nan
+        df_valid["is_oscillatory"] = False
+        df_valid["damping_zeta"] = np.nan
+
+    # 4. Perform 0-1 Normalization (Utility Mapping) on all valid trials
     # 1.0 always represents the best performance; 0.0 represents the worst.
     weighted_score = pd.Series(0.0, index=df_valid.index)
     sum_weights = 0.0
@@ -213,8 +284,52 @@ def export_best_trials(
     df_valid["calculated_cost"] = weighted_score
     df_valid["utility_percentage"] = (weighted_score / max(1e-6, sum_weights)) * 100.0
 
-    # 5. Sort by weighted score descending (best trials on top)
-    df_sorted = df_valid.sort_values(by="calculated_cost", ascending=False).copy()
+    # 4b. Apply optional settling-time, oscillation, and safety filters
+    df_filtered = df_valid.copy()
+    if no_osc:
+        df_filtered = df_filtered[~df_filtered["is_oscillatory"]]
+    if max_tau is not None:
+        df_filtered = df_filtered[df_filtered["tau_exact_s"] <= float(max_tau)]
+    if max_pen is not None:
+        pen_col = next((c for c in obj_cols if "penetration" in c.lower()), None)
+        if pen_col is not None:
+            df_filtered = df_filtered[df_filtered[pen_col] <= float(max_pen)]
+    if max_unfeasible is not None:
+        unf_col = next((c for c in obj_cols if "unfeasible" in c.lower()), None)
+        if unf_col is not None:
+            df_filtered = df_filtered[df_filtered[unf_col] <= float(max_unfeasible)]
+
+    if (no_osc or max_tau is not None or max_pen is not None or max_unfeasible is not None):
+        print(
+            f"\nAfter post-filters (no_osc={no_osc}, max_tau={max_tau}, "
+            f"max_pen={max_pen}, max_unfeasible={max_unfeasible}): {len(df_filtered)} trials remain."
+        )
+    if df_filtered.empty:
+        raise ValueError("No trials matched the requested settling/safety filters.")
+
+    # Deduplicate by rounded parameter tuple (keeping highest utility among duplicates)
+    df_dedup = df_filtered.sort_values(by="calculated_cost", ascending=False).copy()
+    dedup_cols = [
+        c for c in (
+            "params_gamma",
+            "params_lambda_pos",
+            "params_lambda_vel",
+            "params_lambda_scaling",
+            "params_lambda_acc",
+        )
+        if c in df_dedup.columns
+    ]
+    if dedup_cols:
+        key_df = df_dedup[dedup_cols].round(6)
+        df_dedup = df_dedup.loc[~key_df.duplicated(keep="first")].copy()
+
+    # 5. Sort by tau_exact_s ascending (tie-break by utility desc) or by utility descending
+    if sort_by == "tau":
+        df_sorted = df_dedup.sort_values(
+            by=["tau_exact_s", "calculated_cost"], ascending=[True, False]
+        ).copy()
+    else:
+        df_sorted = df_dedup.sort_values(by="calculated_cost", ascending=False).copy()
     top_samples = df_sorted.head(top_n).copy()
 
     # 6. Organize and order columns logically
@@ -227,7 +342,7 @@ def export_best_trials(
     norm_cols = [f"norm_{c.removeprefix('values_')}" for c in obj_cols if f"norm_{c.removeprefix('values_')}" in top_samples.columns]
 
     ordered_cols = (
-        ["timestamp", "study_name", "number", "calculated_cost", "utility_percentage"]
+        ["timestamp", "study_name", "number", "calculated_cost", "utility_percentage", "tau_exact_s", "is_oscillatory", "damping_zeta"]
         + norm_cols
         + obj_cols
         + param_cols
@@ -236,26 +351,26 @@ def export_best_trials(
     final_cols = [c for c in ordered_cols if c in top_samples.columns]
     result_df = top_samples[final_cols].copy()
 
-    # 7. Save to CSV
-    out_path = Path(output_csv).resolve()
+    # 7. Save to CSV (resolve relative paths against package root)
+    out_path = resolve_path(output_csv)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     result_df.to_csv(out_path, index=False)
     print(f"\nSuccessfully saved top {len(result_df)} trials to: {out_path}")
 
     # 8. Print formatted summary table to console
-    print("\n" + "=" * 115)
-    print(f"TOP {len(result_df)} TRIALS RANKING (Study: {study_name})")
-    print("=" * 115)
+    print("\n" + "=" * 135)
+    print(f"TOP {len(result_df)} TRIALS RANKING (Study: {study_name} | sort_by={sort_by})")
+    print("=" * 135)
 
     display_cols = (
-        ["number", "calculated_cost", "utility_percentage"]
+        ["number", "utility_percentage", "tau_exact_s", "is_oscillatory", "damping_zeta"]
         + obj_cols
-        + [p for p in param_cols if p in ["params_gamma", "params_lambda_pos", "params_lambda_vel", "params_lambda_scaling"]]
+        + [p for p in param_cols if p in ["params_gamma", "params_lambda_pos", "params_lambda_vel", "params_lambda_scaling", "params_lambda_acc"]]
     )
     disp = result_df[display_cols].copy()
     disp.columns = [c.replace("values_", "val_").replace("params_", "p_") for c in disp.columns]
     print(disp.to_string(index=False, justify="right"))
-    print("=" * 115)
+    print("=" * 135)
 
     return result_df
 
@@ -263,16 +378,68 @@ def export_best_trials(
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Export top Optuna trials to CSV with 0-1 normalization.")
-    parser.add_argument("--db", default=DB_PATH, help=f"Path to SQLite DB or URL (default: {DB_PATH})")
-    parser.add_argument("--study", default=STUDY_NAME, help="Optuna study name (default: auto/constant)")
-    parser.add_argument("--out", default=OUTPUT_CSV_PATH, help=f"Output CSV path (default: {OUTPUT_CSV_PATH})")
-    parser.add_argument("--top", type=int, default=TOP_N, help=f"Number of top trials to export (default: {TOP_N})")
+    parser = argparse.ArgumentParser(
+        description="Export top Optuna trials to CSV using config/export_best_trials.yaml with optional CLI overrides."
+    )
+    parser.add_argument(
+        "--config",
+        default=DEFAULT_CONFIG_FILE,
+        help=f"YAML config filename in config/ or path (default: {DEFAULT_CONFIG_FILE}).",
+    )
+    parser.add_argument("--db", default=None, help="Override input.db_path (SQLite path or URL).")
+    parser.add_argument("--study", default=None, help="Override input.study_name.")
+    parser.add_argument("--out", default=None, help="Override output.csv_path.")
+    parser.add_argument("--top", type=int, default=None, help="Override output.top_n.")
+    parser.add_argument("--tc", type=float, default=None, help="Override controller.Tc [s] for tau computation.")
+    parser.add_argument("--max-tau", type=float, default=None, help="Override filters.max_tau [s].")
+    parser.add_argument(
+        "--no-osc",
+        dest="no_osc",
+        action="store_true",
+        default=None,
+        help="Override filters.no_osc=true (exclude oscillatory/underdamped trials).",
+    )
+    parser.add_argument(
+        "--allow-osc",
+        dest="no_osc",
+        action="store_false",
+        help="Override filters.no_osc=false (allow oscillatory/underdamped trials).",
+    )
+    parser.add_argument("--max-pen", type=float, default=None, help="Override filters.max_pen [m].")
+    parser.add_argument(
+        "--max-unfeasible",
+        type=float,
+        default=None,
+        help="Override filters.max_unfeasible (also overrides default 900 outlier cutoff).",
+    )
+    parser.add_argument(
+        "--sort-by",
+        choices=["utility", "tau"],
+        default=None,
+        help="Override output.sort_by ('utility' or 'tau').",
+    )
     args = parser.parse_args()
 
-    export_best_trials(
-        db_path=args.db,
-        study_name=args.study,
-        output_csv=args.out,
-        top_n=args.top,
-    )
+    cfg = load_export_config(args.config)
+    if args.db is not None:
+        cfg["db_path"] = args.db
+    if args.study is not None:
+        cfg["study_name"] = args.study
+    if args.out is not None:
+        cfg["output_csv"] = args.out
+    if args.top is not None:
+        cfg["top_n"] = args.top
+    if args.tc is not None:
+        cfg["tc"] = args.tc
+    if args.max_tau is not None:
+        cfg["max_tau"] = args.max_tau
+    if args.no_osc is not None:
+        cfg["no_osc"] = args.no_osc
+    if args.max_pen is not None:
+        cfg["max_pen"] = args.max_pen
+    if args.max_unfeasible is not None:
+        cfg["max_unfeasible"] = args.max_unfeasible
+    if args.sort_by is not None:
+        cfg["sort_by"] = args.sort_by
+
+    export_best_trials(**cfg)

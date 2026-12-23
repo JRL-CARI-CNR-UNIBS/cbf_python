@@ -53,9 +53,9 @@ controller:
     - "tool0"
 
 ranges:
-  lambda_pos: [100.0, 100000.0]
-  lambda_vel: [0.01, 100.0]
-  lambda_acc: [1.0e-11, 1.0e-4]
-  lambda_scaling: [5.0, 500.0]
-  # lambda_tube: [1.0e3, 1.0e7]
+  lambda_vel_fixed: 1.0
+  tau_exact: [0.1, 2.5]          # Target overdamped discrete settling time constant [s]
+  acc_ratio: [1.0e-7, 0.95]      # Fraction of max_overdamped_lambda_acc(tau_exact, lambda_vel, Tc)
+  lambda_scaling: [0.05, 500.0]  # Widened since lambda_vel is fixed to 1.0
+  # lambda_tube: [1.0e2, 1.0e6]
   gamma: [0.5, 15.0]

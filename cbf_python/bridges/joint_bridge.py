@@ -20,7 +20,7 @@ from sensor_msgs.msg import JointState
 from geometry_msgs.msg import PoseArray
 from tf2_ros import Buffer, TransformListener
 
-from controller_manager_msgs.srv import SwitchController
+from controller_manager_msgs.srv import ListControllers, SwitchController
 from builtin_interfaces.msg import Duration as MsgDuration
 
 try:
@@ -45,6 +45,8 @@ class JointStateCommandBridge(Node, BaseCommandBridgeABC):
         command_topic: str = "/forward_position_controller/commands",
         obstacles_topics: Iterable[str] = ("/rs1/poses", "/rs2/poses"),
         kinematics_topics: Iterable[str] = ("/zed/zed_node/body_trk/skeletons_kinematics",),
+        excluded_kp_indices: Iterable[int] = (8, 9, 10, 11, 12, 13),
+        min_obstacle_z: Optional[float] = 0.85,
         start_executor: bool = True,
     ) -> None:
         try:
@@ -77,6 +79,8 @@ class JointStateCommandBridge(Node, BaseCommandBridgeABC):
         self.kinematics_: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         self.kinematics_kp_indices_: Dict[str, np.ndarray] = {}
         self._kin_last_recv_: Dict[str, rclpy.time.Time] = {}
+        self._excluded_kp_indices = frozenset(int(i) for i in excluded_kp_indices)
+        self._min_obstacle_z: Optional[float] = float(min_obstacle_z) if min_obstacle_z is not None else None
 
         self._poses_subs = []
         for topic in obstacles_topics:
@@ -157,19 +161,50 @@ class JointStateCommandBridge(Node, BaseCommandBridgeABC):
             self.obstacles_[topic_name] = new_poses
             self._obstacles_last_recv_[topic_name] = self.get_clock().now()
 
+    @staticmethod
+    def _extract_xyz(elem: Any) -> Optional[Tuple[float, float, float]]:
+        """Extract an (x, y, z) tuple from a Keypoint3D (.kp), Point (.x/.y/.z), or sequence."""
+        if elem is None:
+            return None
+        if hasattr(elem, "kp"):
+            kp = elem.kp
+            if kp is not None and len(kp) >= 3:
+                return (float(kp[0]), float(kp[1]), float(kp[2]))
+            return None
+        if hasattr(elem, "x") and hasattr(elem, "y") and hasattr(elem, "z"):
+            return (float(elem.x), float(elem.y), float(elem.z))
+        if isinstance(elem, (list, tuple, np.ndarray)) and len(elem) >= 3:
+            return (float(elem[0]), float(elem[1]), float(elem[2]))
+        return None
+
     def _on_objects_kinematics(self, msg: Any, topic_name: str) -> None:
         frame_id = msg.header.frame_id or "world"
         stamp = msg.header.stamp
-        T_fw = self._get_transform_matrix_to_world(frame_id, stamp)
-
-        if T_fw is None:
+        if frame_id == "world":
             R = np.eye(3)
             p = np.zeros(3)
         else:
-            R = T_fw[:3, :3]
-            p = T_fw[:3, 3]
+            T_fw = self._get_transform_matrix_to_world(frame_id, stamp)
+            if T_fw is None:
+                R = np.eye(3)
+                p = np.zeros(3)
+            else:
+                R = T_fw[:3, :3]
+                p = T_fw[:3, 3]
 
-        total_kps = sum(len(getattr(obj, "keypoints_kinematics", [])) for obj in msg.objects)
+        total_kps = 0
+        for obj in msg.objects:
+            inner = getattr(obj, "object", None)
+            sk = getattr(inner, "skeleton_3d", None) if inner is not None else None
+            sk_kps = getattr(sk, "keypoints", None) if sk is not None else None
+            if sk_kps is not None and len(sk_kps) > 0:
+                if getattr(inner, "skeleton_available", True):
+                    total_kps += len(sk_kps)
+            else:
+                kps = getattr(obj, "keypoints_kinematics", None)
+                if kps:
+                    total_kps += len(kps)
+
         buf = self._kin_buffers.get(topic_name)
         if buf is None or buf["pos"].shape[0] < total_kps:
             buf = {
@@ -184,13 +219,73 @@ class JointStateCommandBridge(Node, BaseCommandBridgeABC):
         vel_buf = buf["vel"]
         acc_buf = buf["acc"]
         kp_idx_buf = buf["kp_idx"]
+        excluded_kps = getattr(self, "_excluded_kp_indices", frozenset((8, 9, 10, 11, 12, 13)))
+        min_z = getattr(self, "_min_obstacle_z", 0.85)
         k_valid = 0
 
         for obj in msg.objects:
+            inner = getattr(obj, "object", None)
+            sk = getattr(inner, "skeleton_3d", None) if inner is not None else None
+            sk_kps = getattr(sk, "keypoints", None) if sk is not None else None
+
+            if sk_kps is not None and len(sk_kps) > 0:
+                if not getattr(inner, "skeleton_available", True):
+                    continue
+                vel_list = getattr(obj, "keypoint_velocities", None)
+                if vel_list is None:
+                    vel_list = ()
+                acc_list = getattr(obj, "keypoint_accelerations", None)
+                if acc_list is None:
+                    acc_list = ()
+
+                for kp_idx, kp_pos in enumerate(sk_kps):
+                    if kp_idx in excluded_kps:
+                        continue
+                    pos_xyz = self._extract_xyz(kp_pos)
+                    if pos_xyz is None:
+                        continue
+                    px, py, pz = pos_xyz
+                    if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(pz)):
+                        continue
+                    if abs(px) < 1e-12 and abs(py) < 1e-12 and abs(pz) < 1e-12:
+                        continue
+
+                    pw = R @ np.array([px, py, pz]) + p
+                    if min_z is not None and pw[2] < min_z:
+                        continue
+
+                    vel_xyz = self._extract_xyz(vel_list[kp_idx]) if kp_idx < len(vel_list) else None
+                    if vel_xyz is not None:
+                        vx, vy, vz = vel_xyz
+                        vx = vx if math.isfinite(vx) else 0.0
+                        vy = vy if math.isfinite(vy) else 0.0
+                        vz = vz if math.isfinite(vz) else 0.0
+                    else:
+                        vx, vy, vz = 0.0, 0.0, 0.0
+
+                    acc_xyz = self._extract_xyz(acc_list[kp_idx]) if kp_idx < len(acc_list) else None
+                    if acc_xyz is not None:
+                        ax, ay, az = acc_xyz
+                        ax = ax if math.isfinite(ax) else 0.0
+                        ay = ay if math.isfinite(ay) else 0.0
+                        az = az if math.isfinite(az) else 0.0
+                    else:
+                        ax, ay, az = 0.0, 0.0, 0.0
+
+                    pos_buf[k_valid] = pw
+                    vel_buf[k_valid] = R @ np.array([vx, vy, vz])
+                    acc_buf[k_valid] = R @ np.array([ax, ay, az])
+                    kp_idx_buf[k_valid] = kp_idx
+                    k_valid += 1
+                continue
+
+            # Legacy / mock schema: obj.keypoints_kinematics with .position/.velocity/.acceleration
             kps = getattr(obj, "keypoints_kinematics", None)
             if not kps:
                 continue
             for kp_idx, kp in enumerate(kps):
+                if kp_idx in excluded_kps:
+                    continue
                 pos_local = getattr(kp, "position", None)
                 if pos_local is None:
                     continue
@@ -200,6 +295,10 @@ class JointStateCommandBridge(Node, BaseCommandBridgeABC):
                 if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(pz)):
                     continue
                 if px == 0.0 and py == 0.0 and pz == 0.0:
+                    continue
+
+                pw = R @ np.array([px, py, pz]) + p
+                if min_z is not None and pw[2] < min_z:
                     continue
 
                 vel_local = getattr(kp, "velocity", None)
@@ -212,7 +311,6 @@ class JointStateCommandBridge(Node, BaseCommandBridgeABC):
                 ay = float(getattr(acc_local, "y", 0.0)) if acc_local is not None else 0.0
                 az = float(getattr(acc_local, "z", 0.0)) if acc_local is not None else 0.0
 
-                pw = R @ np.array([px, py, pz]) + p
                 vw = R @ np.array([vx, vy, vz])
                 aw = R @ np.array([ax, ay, az])
 
@@ -358,42 +456,131 @@ class JointStateCommandBridge(Node, BaseCommandBridgeABC):
             return np.vstack(matches)
         return np.zeros((0, 3), dtype=float)
 
-    def switch_to_forward_position_controller_service(self, timeout_sec: float = 10.0) -> None:
-        """Call /controller_manager/switch_controller to switch from trajectory controller to forward position controller."""
+    @staticmethod
+    def _select_conflicting_controllers(
+        controllers: Iterable[Any],
+        target_controller: str,
+        ordered_joint_names: Iterable[str],
+    ) -> Tuple[bool, List[str]]:
+        """Determine whether target_controller is already active and which active controllers conflict."""
+        ctrl_list = list(controllers)
+        target_state = None
+        for c in ctrl_list:
+            if getattr(c, "name", None) == target_controller:
+                target_state = c
+                break
+
+        if target_state is None:
+            raise RuntimeError(f"Controller '{target_controller}' is not loaded in controller_manager")
+
+        if getattr(target_state, "state", "") == "active":
+            return True, []
+
+        joint_set = set(ordered_joint_names)
+        target_ifaces = set(getattr(target_state, "required_command_interfaces", ()) or ())
+        if not target_ifaces:
+            target_ifaces = {f"{j}/position" for j in joint_set}
+        target_joints = {
+            iface.split("/", 1)[0] for iface in target_ifaces if "/" in iface
+        } | joint_set
+
+        to_stop: List[str] = []
+        for c in ctrl_list:
+            name = getattr(c, "name", "")
+            if name == target_controller or getattr(c, "state", "") != "active":
+                continue
+            ctrl_ifaces = set(getattr(c, "claimed_interfaces", ()) or ()) | set(
+                getattr(c, "required_command_interfaces", ()) or ()
+            )
+            ctrl_joints = {iface.split("/", 1)[0] for iface in ctrl_ifaces if "/" in iface}
+            if (ctrl_ifaces & target_ifaces) or (ctrl_joints & target_joints):
+                to_stop.append(str(name))
+
+        return False, to_stop
+
+    def switch_to_forward_position_controller_service(
+        self,
+        timeout_sec: float = 10.0,
+        target_controller: str = "forward_position_controller",
+    ) -> None:
+        """Dynamically deactivate any conflicting active controller and activate target_controller."""
+
+        def _wait_future(future: Any, wait_s: float) -> Any:
+            if self._executor is None:
+                rclpy.spin_until_future_complete(self, future, timeout_sec=wait_s)
+            else:
+                t0 = time.time()
+                while not future.done():
+                    if time.time() - t0 > wait_s:
+                        raise TimeoutError("Timeout waiting for controller_manager service response")
+                    time.sleep(0.01)
+            return future.result()
+
+        # 1. Discover which controller currently holds the UR10e command interfaces
+        list_client = self.create_client(ListControllers, "/controller_manager/list_controllers")
+        deactivate_list: List[str]
+        strictness = SwitchController.Request.STRICT
+        if list_client.wait_for_service(timeout_sec=min(timeout_sec, 5.0)):
+            list_resp = _wait_future(list_client.call_async(ListControllers.Request()), timeout_sec)
+            if list_resp is not None:
+                already_active, deactivate_list = self._select_conflicting_controllers(
+                    list_resp.controller, target_controller, self.ordered_joint_names_
+                )
+                if already_active:
+                    self.get_logger().info(f"'{target_controller}' is already active; no switch needed.")
+                    return
+            else:
+                deactivate_list = [
+                    "scaled_fjt_controller",
+                    "scaled_joint_trajectory_controller",
+                    "joint_trajectory_controller",
+                ]
+                strictness = SwitchController.Request.BEST_EFFORT
+        else:
+            deactivate_list = [
+                "scaled_fjt_controller",
+                "scaled_joint_trajectory_controller",
+                "joint_trajectory_controller",
+            ]
+            strictness = SwitchController.Request.BEST_EFFORT
+
+        # 2. Switch controller using ROS 2 Humble activate/deactivate fields (fallback to start/stop)
         client = self.create_client(SwitchController, "/controller_manager/switch_controller")
         if not client.wait_for_service(timeout_sec=timeout_sec):
             raise RuntimeError("/controller_manager/switch_controller service not available")
 
         req = SwitchController.Request()
-        req.start_controllers = ["forward_position_controller"]
-        req.stop_controllers = ["scaled_joint_trajectory_controller"]
+        if hasattr(req, "activate_controllers"):
+            req.activate_controllers = [target_controller]
+            req.deactivate_controllers = deactivate_list
+        else:
+            req.start_controllers = [target_controller]
+            req.stop_controllers = deactivate_list
 
         if hasattr(req, "strictness"):
-            req.strictness = 0
-        if hasattr(req, "start_asap"):
-            req.start_asap = False
+            req.strictness = strictness
         if hasattr(req, "activate_asap"):
             req.activate_asap = False
+        elif hasattr(req, "start_asap"):
+            req.start_asap = False
         if hasattr(req, "timeout"):
             req.timeout = MsgDuration(sec=0, nanosec=0)
 
-        future = client.call_async(req)
-        if self._executor is None:
-            rclpy.spin_until_future_complete(self, future, timeout_sec=timeout_sec)
-        else:
-            t0 = time.time()
-            while not future.done():
-                if time.time() - t0 > timeout_sec:
-                    raise TimeoutError("Timeout waiting for switch_controller service response")
-                time.sleep(0.01)
-
-        resp = future.result()
+        resp = _wait_future(client.call_async(req), timeout_sec)
         if resp is None:
-            raise RuntimeError("switch_controller service call failed (no response)")
+            raise RuntimeError(
+                f"switch_controller service call failed (no response) for "
+                f"activate={[target_controller]}, deactivate={deactivate_list}"
+            )
         ok = getattr(resp, "ok", True)
         if not ok:
-            raise RuntimeError("switch_controller service returned ok=False")
-        self.get_logger().info("Controller switch request completed successfully.")
+            raise RuntimeError(
+                f"switch_controller service returned ok=False for "
+                f"activate={[target_controller]}, deactivate={deactivate_list}"
+            )
+        self.get_logger().info(
+            f"Controller switch completed: deactivated={deactivate_list}, activated={[target_controller]}"
+        )
 
     def shutdown(self) -> None:
         """Shut down background executor and destroy ROS node."""

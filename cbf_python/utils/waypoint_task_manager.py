@@ -25,9 +25,11 @@ How it works
    >= T_nom`, joint position error <= tol, velocity norm <= tol) or if a
    3.0 s stall / shared-goal yield timeout occurs.
 4. Detects human arrival automatically when strictly the left hand keypoint
-   (ZED BODY_18 LEFT_WRIST, index 7) remains within `human_arrival_radius_m`
-   of the cued station `P_h` for `human_arrival_dwell_s` seconds without
-   exceeding `human_arrival_max_jump_m` between updates.
+   (ZED BODY_18 LEFT_WRIST, index 7) remains within the axis-aligned box
+   (`human_arrival_tol_x_m`, `human_arrival_tol_y_m`, `human_arrival_tol_z_m`)
+   centered on the cued station `P_h` for `human_arrival_dwell_s` seconds
+   without exceeding `human_arrival_max_jump_m` between updates. Robot target
+   and shared-goal tolerances remain spherical.
 
 How to use it
 -------------
@@ -63,6 +65,44 @@ from cbf_python.trajectory.joint_interpolator import SegmentedJointTrap
 
 # Canonical ZED BODY_18 LEFT_WRIST index used for strict left-hand arrival detection.
 DEFAULT_LEFT_HAND_KEYPOINT_INDEX = 7
+
+# Default axis-aligned box half-extents [m] around each station for human arrival
+# detection (tight in X/Y, taller in Z to absorb height estimation variance).
+DEFAULT_HUMAN_ARRIVAL_TOL_XYZ_M = (0.08, 0.08, 0.25)
+
+
+def _validate_tol_xyz(tol_xyz: Any) -> np.ndarray:
+    arr = np.asarray(tol_xyz, dtype=float).reshape(-1)
+    if arr.size != 3 or not np.all(np.isfinite(arr)) or not np.all(arr > 0.0):
+        raise ValueError(
+            f"Human arrival box tolerances must be 3 finite positive values (x, y, z), got {tol_xyz!r}."
+        )
+    return arr.copy()
+
+
+def parse_human_arrival_tol_xyz(tm_cfg: Dict[str, Any]) -> np.ndarray:
+    """Resolve per-axis human arrival box half-extents [m] from task_manager config."""
+    if "human_arrival_tol_xyz_m" in tm_cfg:
+        base = _validate_tol_xyz(tm_cfg["human_arrival_tol_xyz_m"])
+    elif any(
+        k in tm_cfg
+        for k in ("human_arrival_tol_x_m", "human_arrival_tol_y_m", "human_arrival_tol_z_m")
+    ):
+        base = np.array(DEFAULT_HUMAN_ARRIVAL_TOL_XYZ_M, dtype=float)
+    elif "human_arrival_radius_m" in tm_cfg:
+        r = float(tm_cfg["human_arrival_radius_m"])
+        base = _validate_tol_xyz((r, r, r))
+    else:
+        base = np.array(DEFAULT_HUMAN_ARRIVAL_TOL_XYZ_M, dtype=float)
+
+    if "human_arrival_tol_x_m" in tm_cfg:
+        base[0] = float(tm_cfg["human_arrival_tol_x_m"])
+    if "human_arrival_tol_y_m" in tm_cfg:
+        base[1] = float(tm_cfg["human_arrival_tol_y_m"])
+    if "human_arrival_tol_z_m" in tm_cfg:
+        base[2] = float(tm_cfg["human_arrival_tol_z_m"])
+
+    return _validate_tol_xyz(base)
 
 # Canonical column order for per-episode summary CSVs written by hri_logger_node
 # or save_episodes_csv().
@@ -175,7 +215,8 @@ class LeftHandStationTracker:
 
     Enforces:
       - Left-hand keypoint positions only (caller supplies filtered LEFT_WRIST points).
-      - Continuous dwell within `arrival_radius_m` for `arrival_dwell_s`.
+      - Axis-aligned 3D box containment (`arrival_tol_xyz_m`) centered on each station.
+      - Continuous dwell inside the box for `arrival_dwell_s`.
       - Single-step jump rejection (`max_jump_m`) to ignore ZED blurs and teleport spikes.
     """
 
@@ -183,7 +224,8 @@ class LeftHandStationTracker:
         self,
         stations: Dict[str, Station],
         *,
-        arrival_radius_m: float = 0.15,
+        arrival_tol_xyz_m: Optional[Any] = None,
+        arrival_radius_m: Optional[float] = None,
         arrival_dwell_s: float = 0.30,
         max_jump_m: float = 0.35,
     ) -> None:
@@ -192,7 +234,13 @@ class LeftHandStationTracker:
             (name, np.asarray(st.xyz, dtype=float))
             for name, st in sorted(self.stations.items())
         ]
-        self.arrival_radius_m = float(arrival_radius_m)
+        if arrival_tol_xyz_m is not None:
+            self.arrival_tol_xyz_m = _validate_tol_xyz(arrival_tol_xyz_m)
+        elif arrival_radius_m is not None:
+            r = float(arrival_radius_m)
+            self.arrival_tol_xyz_m = _validate_tol_xyz((r, r, r))
+        else:
+            self.arrival_tol_xyz_m = np.array(DEFAULT_HUMAN_ARRIVAL_TOL_XYZ_M, dtype=float)
         self.arrival_dwell_s = float(arrival_dwell_s)
         self.max_jump_m = float(max_jump_m)
 
@@ -233,18 +281,52 @@ class LeftHandStationTracker:
             self.reset()
             return None, None, math.inf, 0.0
 
-        nearest_station: Optional[str] = None
-        min_dist = math.inf
-        closest_hand_pt: Optional[np.ndarray] = None
+        euclid_station: Optional[str] = None
+        euclid_dist = math.inf
+        euclid_pt: Optional[np.ndarray] = None
 
+        hit_station: Optional[str] = None
+        hit_norm_d = math.inf
+        hit_dist = math.inf
+        hit_pt: Optional[np.ndarray] = None
+
+        tol = self.arrival_tol_xyz_m[None, :]
         for st_name, st_xyz in self._station_items:
+            deltas = np.abs(pts - st_xyz[None, :])
             dists = np.linalg.norm(pts - st_xyz[None, :], axis=1)
-            best_i = int(np.argmin(dists))
-            d_val = float(dists[best_i])
-            if d_val < min_dist:
-                min_dist = d_val
-                nearest_station = st_name
-                closest_hand_pt = pts[best_i]
+            best_e = int(np.argmin(dists))
+            d_val = float(dists[best_e])
+            if d_val < euclid_dist:
+                euclid_dist = d_val
+                euclid_station = st_name
+                euclid_pt = pts[best_e]
+
+            inside_mask = np.all(deltas <= tol, axis=1)
+            if np.any(inside_mask):
+                norm_d = np.max(deltas / tol, axis=1)
+                inside_idx = np.flatnonzero(inside_mask)
+                best_in_local = int(np.argmin(norm_d[inside_idx]))
+                best_in = int(inside_idx[best_in_local])
+                cand_norm = float(norm_d[best_in])
+                cand_dist = float(dists[best_in])
+                if (cand_norm < hit_norm_d) or (
+                    math.isclose(cand_norm, hit_norm_d) and cand_dist < hit_dist
+                ):
+                    hit_station = st_name
+                    hit_norm_d = cand_norm
+                    hit_dist = cand_dist
+                    hit_pt = pts[best_in]
+
+        if hit_station is not None:
+            nearest_station = hit_station
+            min_dist = hit_dist
+            closest_hand_pt = hit_pt
+            inside_box = True
+        else:
+            nearest_station = euclid_station
+            min_dist = euclid_dist
+            closest_hand_pt = euclid_pt
+            inside_box = False
 
         assert closest_hand_pt is not None
         jumped = False
@@ -254,7 +336,7 @@ class LeftHandStationTracker:
 
         self._last_hand_pos = closest_hand_pt.copy()
 
-        if nearest_station is not None and min_dist <= self.arrival_radius_m:
+        if inside_box and nearest_station is not None:
             if jumped or nearest_station != self._candidate_station:
                 self._candidate_station = nearest_station
                 self._dwell_s = 0.0
@@ -307,7 +389,7 @@ class WaypointTaskManager:
             tm_cfg.get("human_arrival_keypoint_index", DEFAULT_LEFT_HAND_KEYPOINT_INDEX)
         )
         self.human_arrival_max_jump_m = float(tm_cfg.get("human_arrival_max_jump_m", 0.35))
-        self.human_arr_rad = float(tm_cfg.get("human_arrival_radius_m", 0.15))
+        self.human_arr_tol_xyz: np.ndarray = parse_human_arrival_tol_xyz(tm_cfg)
         self.human_arr_dwell = float(tm_cfg.get("human_arrival_dwell_s", 0.30))
         self.human_retreat_x = float(tm_cfg.get("human_retreat_x_m", 0.60))
         self.human_retreat_dwell = float(tm_cfg.get("human_retreat_dwell_s", 0.30))
@@ -632,15 +714,22 @@ class WaypointTaskManager:
             human_at_goal = False
             jumped = False
             if hand_pts.shape[0] > 0:
-                dists = np.linalg.norm(hand_pts - h_xyz[None, :], axis=1)
-                best_i = int(np.argmin(dists))
-                closest_hand = hand_pts[best_i]
+                deltas = np.abs(hand_pts - h_xyz[None, :])
+                inside_mask = np.all(deltas <= self.human_arr_tol_xyz[None, :], axis=1)
+                if np.any(inside_mask):
+                    norm_d = np.max(deltas / self.human_arr_tol_xyz[None, :], axis=1)
+                    inside_idx = np.flatnonzero(inside_mask)
+                    best_i = int(inside_idx[int(np.argmin(norm_d[inside_idx]))])
+                    closest_hand = hand_pts[best_i]
+                    human_at_goal = True
+                else:
+                    dists = np.linalg.norm(hand_pts - h_xyz[None, :], axis=1)
+                    best_i = int(np.argmin(dists))
+                    closest_hand = hand_pts[best_i]
                 if self._last_hand_pos is not None and self.human_arrival_max_jump_m > 0.0:
                     if float(np.linalg.norm(closest_hand - self._last_hand_pos)) > self.human_arrival_max_jump_m:
                         jumped = True
                 self._last_hand_pos = closest_hand.copy()
-                if float(dists[best_i]) <= self.human_arr_rad:
-                    human_at_goal = True
             else:
                 self._last_hand_pos = None
 

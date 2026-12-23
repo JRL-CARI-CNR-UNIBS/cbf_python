@@ -9,28 +9,28 @@
 
 stations:
   P1:
-    q_deg: [136.01, -64.24, 87.12, -109.03, 91.04, -137.22]
-    xyz: [0.26, -0.72, 1.44]
+    q_deg: [134, -65, 78, -104, 90, -45]
+    xyz: [0.302, -0.708, 1.33]
     zone: "left"
   P2:
-    q_deg: [121.79, -84.01, 113.27, -115.29, 90.02, -122.73]
-    xyz: [0.24, -0.45, 1.44]
+    q_deg: [119, -84.01, 102, -109, 91, -30]
+    xyz: [0.297, -0.442, 1.33]
     zone: "left"
   P3:
-    q_deg: [94.02, -103.57, 131.37, -114.26, 88.15, -95.04]
-    xyz: [0.22, -0.15, 1.44]
+    q_deg: [92, -98, 117, -109.26, 91, -3]
+    xyz: [0.313, -0.127, 1.33]
     zone: "center"
   P4:
-    q_deg: [57.41, -107.55, 134.49, -115.16, 86.40, -58.41]
-    xyz: [0.22, 0.15, 1.44]
+    q_deg: [62, -100.55, 118, -109, 91, 28.41]
+    xyz: [0.313, 0.170, 1.34]
     zone: "center"
   P5:
-    q_deg: [38.75, -93.11, 123.50, -119.85, 86.03, -39.76]
-    xyz: [0.25, 0.40, 1.44]
+    q_deg: [40, -88, 107, -109.85, 91, 50.76]
+    xyz: [0.314, 0.477, 1.33]
     zone: "right"
   P6:
-    q_deg: [30.27, -79.39, 108.81, -119.47, 86.00, -31.28]
-    xyz: [0.27, 0.60, 1.44]
+    q_deg: [30.27, -73, 89, -106.47, 91.00, 60]
+    xyz: [0.313, 0.714, 1.34]
     zone: "right"
 
 # Common controller configuration shared across all experiments in this file.
@@ -81,8 +81,8 @@ controller:
 
   # --- Optimal QP weights loaded from Optuna CSV ---
   load_from_csv: true
-  params_filename: "params_csv/best_trials_capsule_no_tube.csv"
-  rank: 10
+  params_filename: "params_csv/best_trials_capsule_fast_settle.csv"
+  rank: 2
   # Optional: select a specific Optuna trial ID instead of rank (and comment out rank):
   # trial_number: 8375
 
@@ -98,8 +98,10 @@ task_manager:
   robot_goal_vel_tol_rad_s: 0.05
   human_arrival_keypoint_index: 7   # ZED BODY_18 LEFT_WRIST (left hand only; ignores legs/torso/blur)
   human_arrival_max_jump_m: 0.35    # Single-step displacement jump [m] that resets dwell against ZED teleports/blurs
-  human_arrival_radius_m: 0.15
-  human_arrival_dwell_s: 0.30
+  human_arrival_tol_x_m: 0.20       # Human detection box half-extent along X [m] (low horizontal tolerance)
+  human_arrival_tol_y_m: 0.08       # Human detection box half-extent along Y [m] (low horizontal tolerance)
+  human_arrival_tol_z_m: 0.25       # Human detection box half-extent along Z [m] (higher vertical tolerance)
+  human_arrival_dwell_s: 0.10
   human_retreat_x_m: 0.60
   human_retreat_dwell_s: 0.30
   stall_scaling_thresh: 0.05

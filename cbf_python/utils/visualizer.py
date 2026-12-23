@@ -74,15 +74,16 @@ class VisualizationDaemon:
     renders the most recent snapshot without stalling the real-time servo loop.
     """
 
-    def __init__(self, viz: MeshcatVisualizer, refresh_hz: float = 60.0) -> None:
+    def __init__(self, viz: MeshcatVisualizer, refresh_hz: float = 60.0, start_thread: bool = True) -> None:
         self.viz = viz
         self.refresh_hz = refresh_hz
         self._lock = threading.Lock()
 
         self._q: Optional[np.ndarray] = None
-        self._Tgoal: np.ndarray = np.eye(4)
-        self._obstacles: List[np.ndarray] = []
+        self._Tgoal: Optional[np.ndarray] = None
+        self._obstacles: Optional[List[np.ndarray]] = None
         self._obstacle_velocities: List[np.ndarray] = []
+        self._highlight_points: Optional[List[np.ndarray]] = None
         self._viz_string: str = ""
         self._path: List[np.ndarray] = []
         self._pending_stations: Optional[tuple] = None
@@ -92,32 +93,50 @@ class VisualizationDaemon:
         self._pathview = self.viz.viewer["/path"]
 
         self._created_obstacles: set[str] = set()
+        self._created_highlights: set[str] = set()
         self._created_goal: bool = False
 
-        self._thread = threading.Thread(target=self._thread_main, daemon=True)
-        self._thread.start()
+        self._thread: Optional[threading.Thread] = None
+        if start_thread:
+            self._thread = threading.Thread(target=self._thread_main, daemon=True)
+            self._thread.start()
+
+    @staticmethod
+    def _filter_finite_points(points: List[np.ndarray]) -> List[np.ndarray]:
+        filtered: List[np.ndarray] = []
+        for p in points:
+            p_arr = np.asarray(p, dtype=float).reshape(-1)
+            if p_arr.size == 3 and np.all(np.isfinite(p_arr)):
+                filtered.append(p_arr.copy())
+        return filtered
 
     def push_state(
         self,
         q: np.ndarray,
-        Tgoal: Any,
-        obstacles: List[np.ndarray],
+        Tgoal: Optional[Any] = None,
+        obstacles: Optional[List[np.ndarray]] = None,
         obstacle_velocities: Optional[List[np.ndarray]] = None,
         viz_string: str = "",
+        highlight_points: Optional[List[np.ndarray]] = None,
     ) -> None:
         """Update latest simulation state thread-safely in O(1) time."""
         if not self._lock.locked():
             with self._lock:
                 self._q = q.copy()
-                if hasattr(Tgoal, "homogeneous"):
+                if Tgoal is None:
+                    self._Tgoal = None
+                elif hasattr(Tgoal, "homogeneous"):
                     self._Tgoal = Tgoal.homogeneous.copy()
                 else:
                     self._Tgoal = np.asarray(Tgoal).copy()
-                self._obstacles = [p.copy() for p in obstacles]
+                if obstacles is not None:
+                    self._obstacles = self._filter_finite_points(obstacles)
                 if obstacle_velocities is not None:
                     self._obstacle_velocities = [v.copy() for v in obstacle_velocities]
                 else:
                     self._obstacle_velocities = []
+                if highlight_points is not None:
+                    self._highlight_points = self._filter_finite_points(highlight_points)
                 self._viz_string = str(viz_string)
 
     def publish_path(self, pts: np.ndarray) -> None:
@@ -130,16 +149,31 @@ class VisualizationDaemon:
         stations: Dict[str, Any],
         rail_z: float = 1.022,
         tile_size: float = 0.16,
+        target_radius: Optional[float] = None,
+        target_box_half_extents: Optional[Any] = None,
     ) -> None:
         """Queue colored, numbered square station markers to be rendered on the Meshcat daemon thread."""
+        box_tuple: Optional[tuple[float, float, float]] = None
+        if target_box_half_extents is not None:
+            arr = np.asarray(target_box_half_extents, dtype=float).reshape(-1)
+            if arr.size == 3:
+                box_tuple = (float(arr[0]), float(arr[1]), float(arr[2]))
         with self._lock:
-            self._pending_stations = (dict(stations), float(rail_z), float(tile_size))
+            self._pending_stations = (
+                dict(stations),
+                float(rail_z),
+                float(tile_size),
+                float(target_radius) if target_radius is not None else None,
+                box_tuple,
+            )
 
     def _render_stations(
         self,
         stations: Dict[str, Any],
         rail_z: float,
         tile_size: float,
+        target_radius: Optional[float] = None,
+        target_box_half_extents: Optional[tuple[float, float, float]] = None,
     ) -> None:
         fallback_palette = list(STATION_COLORS_HEX.values())
         rot_upright = tf.rotation_matrix(np.pi / 2.0, [0.0, 0.0, 1.0])
@@ -177,6 +211,36 @@ class VisualizationDaemon:
                 g.Line(g.PointsGeometry(pts), g.LineBasicMaterial(color=color_int))
             )
 
+            if target_box_half_extents is not None and all(v > 0.0 for v in target_box_half_extents):
+                tx, ty, tz = target_box_half_extents
+                T_target = tf.translation_matrix([float(xyz[0]), float(xyz[1]), float(xyz[2])])
+                center_node = self.viz.viewer[f"/stations/{name}/target_center"]
+                center_node.set_object(
+                    g.Sphere(0.025), g.MeshLambertMaterial(color=color_int)
+                )
+                center_node.set_transform(T_target)
+
+                zone_node = self.viz.viewer[f"/stations/{name}/target_zone"]
+                zone_node.set_object(
+                    g.Box([2.0 * tx, 2.0 * ty, 2.0 * tz]),
+                    g.MeshLambertMaterial(color=color_int, opacity=0.25, transparent=True),
+                )
+                zone_node.set_transform(T_target)
+            elif target_radius is not None and target_radius > 0.0:
+                T_target = tf.translation_matrix([float(xyz[0]), float(xyz[1]), float(xyz[2])])
+                center_node = self.viz.viewer[f"/stations/{name}/target_center"]
+                center_node.set_object(
+                    g.Sphere(0.025), g.MeshLambertMaterial(color=color_int)
+                )
+                center_node.set_transform(T_target)
+
+                zone_node = self.viz.viewer[f"/stations/{name}/target_zone"]
+                zone_node.set_object(
+                    g.Sphere(float(target_radius)),
+                    g.MeshLambertMaterial(color=color_int, opacity=0.25, transparent=True),
+                )
+                zone_node.set_transform(T_target)
+
     def _flush(self) -> None:
         if not self._lock.acquire(blocking=False):
             return
@@ -184,7 +248,8 @@ class VisualizationDaemon:
         try:
             q_copy = self._q.copy() if self._q is not None else None
             Tgoal_copy = self._Tgoal.copy() if self._Tgoal is not None else None
-            obstacles_copy = [p.copy() for p in self._obstacles] if self._obstacles else None
+            obstacles_copy = [p.copy() for p in self._obstacles] if self._obstacles is not None else None
+            highlight_copy = [p.copy() for p in self._highlight_points] if self._highlight_points is not None else None
             obs_vel_copy = [v.copy() for v in self._obstacle_velocities] if self._obstacle_velocities else None
             viz_string_copy = str(self._viz_string)
 
@@ -219,8 +284,10 @@ class VisualizationDaemon:
             self.viz.viewer["goal"].set_transform(Tgoal_copy)
 
         if obstacles_copy is not None:
+            active_obs: set[str] = set()
             for i, pos in enumerate(obstacles_copy):
                 node_name = f"obstacle_{i}"
+                active_obs.add(node_name)
                 if node_name not in self._created_obstacles:
                     color = 0x000000 if i == 7 else 0xFF0000
                     self.viz.viewer[node_name].set_object(
@@ -228,6 +295,24 @@ class VisualizationDaemon:
                     )
                     self._created_obstacles.add(node_name)
                 self.viz.viewer[node_name].set_transform(tf.translation_matrix(pos))
+            for stale_node in list(self._created_obstacles - active_obs):
+                self.viz.viewer[stale_node].delete()
+                self._created_obstacles.remove(stale_node)
+
+        if highlight_copy is not None:
+            active_hl: set[str] = set()
+            for i, pos in enumerate(highlight_copy):
+                node_name = f"/tracked_hand/kp_{i}"
+                active_hl.add(node_name)
+                if node_name not in self._created_highlights:
+                    self.viz.viewer[node_name].set_object(
+                        g.Sphere(0.115), g.MeshLambertMaterial(color=0x00E5FF)
+                    )
+                    self._created_highlights.add(node_name)
+                self.viz.viewer[node_name].set_transform(tf.translation_matrix(pos))
+            for stale_node in list(self._created_highlights - active_hl):
+                self.viz.viewer[stale_node].delete()
+                self._created_highlights.remove(stale_node)
 
         if viz_string_copy:
             meshcat_shapes.textarea(self._hud, viz_string_copy, width=1.5, height=1.0, font_size=80)
