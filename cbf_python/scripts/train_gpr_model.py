@@ -49,6 +49,31 @@ TARGET_SPECS: List[Tuple[str, str, str]] = [
 ]
 
 VALID_KERNELS = ("matern32", "matern52", "rbf")
+VALID_H_WARPS = ("asinh", "log", "none")
+
+
+def warp_h(h: np.ndarray, h_warp: str = "asinh", h_warp_scale: float = 0.10) -> np.ndarray:
+    """Stretch the non-uniform `h` axis so GP smoothness matches our grid spacing.
+
+    Our grid packs points tightly near `h = 0` (where parameters change fast) and
+    spaces them widely at large `h = 0.45..0.65` (where parameters are nearly flat).
+    A plain GP sees that wide gap as "far away" and creates fake bumps and huge
+    uncertainty bubbles. Warping `h` smoothly before feeding it to the GP lets it
+    bend sharply near `h = 0` while staying calm and steady at large `h`.
+
+    - `"asinh"` (default): smooth, works for ALL real `h` (positive and negative).
+    - `"log"`            : `log(max(h + scale, 1e-3))`.
+    - `"none"`           : raw linear `h` (no warp).
+    """
+    arr = np.asarray(h, dtype=np.float64)
+    scale = max(float(h_warp_scale), 1e-6)
+    if h_warp == "none":
+        return arr
+    if h_warp == "asinh":
+        return np.arcsinh(arr / scale)
+    if h_warp == "log":
+        return np.log(np.maximum(arr + scale, 1e-3))
+    raise ValueError(f"Unsupported h_warp '{h_warp}'. Use one of {VALID_H_WARPS}.")
 
 
 # ==============================================================================
@@ -338,12 +363,23 @@ class GPRControllerModel:
         models: Dict[str, ARDGaussianProcess],
         param_bounds: Dict[str, Tuple[float, float]],
         metadata: Optional[Dict[str, Any]] = None,
+        h_warp: str = "none",
+        h_warp_scale: float = 0.10,
     ) -> None:
         self.X_mean = np.asarray(X_mean, dtype=np.float64)
         self.X_std = np.maximum(np.asarray(X_std, dtype=np.float64), 1e-6)
         self.models = models
         self.param_bounds = param_bounds
         self.metadata = metadata or {}
+        # Default `"none"` keeps older `.npz` files (saved before warping existed) working identically.
+        self.h_warp = str(h_warp)
+        self.h_warp_scale = float(h_warp_scale)
+
+    def _transform_inputs(self, h_arr: np.ndarray, v_arr: np.ndarray) -> np.ndarray:
+        """Apply optional `h` warp and input standardization so callers pass raw (h, v_rel)."""
+        h_feat = warp_h(h_arr, h_warp=self.h_warp, h_warp_scale=self.h_warp_scale)
+        X_feat = np.column_stack([h_feat, v_arr])
+        return (X_feat - self.X_mean) / self.X_std
 
     @classmethod
     def fit_from_dataframe(
@@ -352,6 +388,8 @@ class GPRControllerModel:
         kernel: str = "matern32",
         hetero_weight: float = 0.0,
         feasible_only: bool = False,
+        h_warp: str = "asinh",
+        h_warp_scale: float = 0.10,
     ) -> "GPRControllerModel":
         """Train all 4 GP models from a dataset DataFrame."""
         work = _prepare_target_columns(df)
@@ -360,12 +398,14 @@ class GPRControllerModel:
         if len(work) < 4:
             raise ValueError(f"Need at least 4 rows to train GPR models, got {len(work)}.")
 
-        # Standardize `(h, v_rel)` to mean 0 and std 1 because `h` (~0.2 m) and
-        # `v_rel` (~0.6 m/s) live in different units and scales.
+        # Warp `h` first (so tight points near h=0 and wide gaps at large h look evenly spaced),
+        # then standardize both axes to mean 0 and std 1 because meters and m/s have different scales.
         X_raw = work[["h_target", "v_rel_target"]].to_numpy(dtype=np.float64)
-        X_mean = X_raw.mean(axis=0)
-        X_std = np.maximum(X_raw.std(axis=0), 1e-6)
-        X_norm = (X_raw - X_mean) / X_std
+        h_warped = warp_h(X_raw[:, 0], h_warp=h_warp, h_warp_scale=h_warp_scale)
+        X_feat = np.column_stack([h_warped, X_raw[:, 1]])
+        X_mean = X_feat.mean(axis=0)
+        X_std = np.maximum(X_feat.std(axis=0), 1e-6)
+        X_norm = (X_feat - X_mean) / X_std
 
         models: Dict[str, ARDGaussianProcess] = {}
         param_bounds: Dict[str, Tuple[float, float]] = {}
@@ -405,10 +445,20 @@ class GPRControllerModel:
             "kernel_arg": kernel,
             "hetero_weight": float(hetero_weight),
             "feasible_only": bool(feasible_only),
+            "h_warp": str(h_warp),
+            "h_warp_scale": float(h_warp_scale),
             "h_range": [float(X_raw[:, 0].min()), float(X_raw[:, 0].max())],
             "v_rel_range": [float(X_raw[:, 1].min()), float(X_raw[:, 1].max())],
         }
-        return cls(X_mean=X_mean, X_std=X_std, models=models, param_bounds=param_bounds, metadata=metadata)
+        return cls(
+            X_mean=X_mean,
+            X_std=X_std,
+            models=models,
+            param_bounds=param_bounds,
+            metadata=metadata,
+            h_warp=h_warp,
+            h_warp_scale=h_warp_scale,
+        )
 
     def predict_log(
         self,
@@ -416,13 +466,12 @@ class GPRControllerModel:
         v_rel: Union[float, np.ndarray],
         return_obs_std: bool = False,
     ) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
-        """Predict `log10` mean and std for any scalar or array of `(h, v_rel)` values."""
+        """Predict `log10` mean and std for any scalar or array of raw `(h, v_rel)` values."""
         h_arr = np.atleast_1d(np.asarray(h, dtype=np.float64))
         v_arr = np.atleast_1d(np.asarray(v_rel, dtype=np.float64))
         h_b, v_b = np.broadcast_arrays(h_arr, v_arr)
-        # Apply the exact same input centering & scaling used during training.
-        X_q = np.column_stack([h_b.ravel(), v_b.ravel()])
-        X_q_std = (X_q - self.X_mean) / self.X_std
+        # Apply the exact same `h` warp and input scaling used during training.
+        X_q_std = self._transform_inputs(h_b.ravel(), v_b.ravel())
 
         preds: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
         for col, gp in self.models.items():
@@ -537,12 +586,15 @@ class GPRControllerModel:
             )
             param_bounds[col] = (float(m["bounds"][0]), float(m["bounds"][1]))
 
+        meta = payload.get("metadata", {})
         return cls(
             X_mean=X_mean,
             X_std=X_std,
             models=models,
             param_bounds=param_bounds,
-            metadata=payload.get("metadata", {}),
+            metadata=meta,
+            h_warp=meta.get("h_warp", "none"),
+            h_warp_scale=float(meta.get("h_warp_scale", 0.10)),
         )
 
 
@@ -910,6 +962,19 @@ def main(argv: Optional[List[str]] = None) -> None:
         help="Train only on rows with cell_feasible == True",
     )
     parser.add_argument(
+        "--h-warp",
+        type=str,
+        choices=["asinh", "log", "none"],
+        default="asinh",
+        help="Monotone warp on `h` to match non-uniform grid density ('asinh' recommended, 'log', or 'none')",
+    )
+    parser.add_argument(
+        "--h-warp-scale",
+        type=float,
+        default=0.10,
+        help="Scale/offset parameter [m] for the `h` warp (e.g. 0.10 for asinh(h/0.10))",
+    )
+    parser.add_argument(
         "--max-curves",
         type=int,
         default=None,
@@ -932,6 +997,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         kernel=args.kernel,
         hetero_weight=args.hetero_weight,
         feasible_only=args.feasible_only,
+        h_warp=args.h_warp,
+        h_warp_scale=args.h_warp_scale,
     )
 
     # 4. Save the trained model to disk as a portable `.npz` archive.
@@ -943,7 +1010,8 @@ def main(argv: Optional[List[str]] = None) -> None:
     # 5. Print a compact summary table of what each GP learned and how accurate it is.
     print(
         f"\n=== Trained ARD GPR Summary (n={model.metadata['n_train']}, "
-        f"kernel={args.kernel}, hetero_weight={args.hetero_weight}) ==="
+        f"kernel={args.kernel}, h_warp={args.h_warp}({args.h_warp_scale}), "
+        f"hetero_weight={args.hetero_weight}) ==="
     )
     print(
         f"{'target':<15s} {'kernel':<9s} {'sf':>6s} {'sn':>6s} {'ell_h':>6s} {'ell_v':>6s} "

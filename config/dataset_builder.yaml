@@ -4,9 +4,9 @@
 
 database:
   use_sqlite: true
-  sqlite_path: "dbs/revised_gpr_dataset.db"
+  sqlite_path: "dbs/revised_gpr_dataset_v2.db"
   url: "postgresql+psycopg2://optuna:optuna_pw@192.169.1.16:5432/optuna_db"
-  study_prefix: "gpr_slice_vrel"
+  study_prefix: "gpr_slice"
 
 # Grid density selection (enables comparative studies in the paper)
 grid_selection:
@@ -54,7 +54,7 @@ selection:
     # Step 4-5: Near-optimal pool & grid-wide spatial regularization (ICM) in gauge-invariant space
     pool_epsilon: 0.05          # Keep candidates within 5% of cell max utility
     min_pool_size: 10           # Minimum candidates in pool (when available)
-    spatial_reg_weight: 0.025   # Neighbor smoothness weight in standardized 4D log-param space
+    spatial_reg_weight: 0.06    # Neighbor smoothness weight in standardized 4D log-param space
     icm_sweeps: 20              # Coordinate-descent sweeps over 2D (h, v_rel) grid
 
 # ==============================================================================

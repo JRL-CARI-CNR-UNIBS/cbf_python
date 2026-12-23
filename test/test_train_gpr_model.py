@@ -82,6 +82,31 @@ def test_heteroscedastic_noise_increases_local_uncertainty():
     assert float(std_high.ravel()[0]) > float(std_low.ravel()[0])
 
 
+@pytest.mark.parametrize("h_warp", ["asinh", "log", "none"])
+def test_h_warp_roundtrip_and_negative_domain_safety(tmp_path: Path, h_warp: str):
+    """Verify h-axis warping saves/loads cleanly and handles deep negative h without NaN/Inf."""
+    df = _make_synthetic_df(noise_std=0.02, seed=19)
+    model = tgm.GPRControllerModel.fit_from_dataframe(
+        df, kernel="matern32", h_warp=h_warp, h_warp_scale=0.10
+    )
+    archive = tmp_path / f"model_{h_warp}.npz"
+    model.save(archive)
+    loaded = tgm.GPRControllerModel.load(archive)
+
+    assert loaded.h_warp == h_warp
+    assert loaded.h_warp_scale == pytest.approx(0.10)
+
+    hs = np.array([-0.30, -0.04, 0.05, 0.30, 0.65])
+    vs = np.array([-1.2, -0.5, 0.0, 0.2, 0.4])
+    p1 = model.predict_log(hs, vs)
+    p2 = loaded.predict_log(hs, vs)
+    for col, _, _ in tgm.TARGET_SPECS:
+        assert np.all(np.isfinite(p1[col][0]))
+        assert np.all(np.isfinite(p1[col][1]))
+        assert np.allclose(p1[col][0], p2[col][0], atol=1e-10)
+        assert np.allclose(p1[col][1], p2[col][1], atol=1e-10)
+
+
 def test_cli_end_to_end_saves_model_and_plots(tmp_path: Path):
     """Verify CLI trains, saves .npz archive, and writes per-parameter PNG figures into plot_dir."""
     df = _make_synthetic_df(noise_std=0.03, seed=3)
