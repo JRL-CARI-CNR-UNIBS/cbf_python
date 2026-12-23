@@ -150,6 +150,24 @@ def load_stations(cfg_dict: Dict[str, Any]) -> Dict[str, Station]:
     return stations
 
 
+def _append_station_leg_waypoints(
+    planner: SegmentedJointTrap,
+    q_start: np.ndarray,
+    q_goal: np.ndarray,
+    stations: Dict[str, Station],
+    via_sweep_deg: float = 55.0,
+) -> None:
+    """Append [optional P3/P4 tucked center via-point, q_goal] to planner."""
+    q0 = np.asarray(q_start, dtype=np.float64)
+    q1 = np.asarray(q_goal, dtype=np.float64)
+    if "P3" in stations and "P4" in stations:
+        q_center = 0.5 * (stations["P3"].q_rad + stations["P4"].q_rad)
+        q1_min, q1_max = min(q0[0], q1[0]), max(q0[0], q1[0])
+        if abs(q1[0] - q0[0]) > np.deg2rad(via_sweep_deg) and (q1_min < q_center[0] < q1_max):
+            planner.addWayPoint(q_center)
+    planner.addWayPoint(q1)
+
+
 def plan_station_segment(
     q_start: np.ndarray,
     q_goal: np.ndarray,
@@ -169,16 +187,40 @@ def plan_station_segment(
 
     planner = SegmentedJointTrap(Dq_max=dq_max, DDq_max=ddq_max)
     planner.addWayPoint(q0)
-    if "P3" in stations and "P4" in stations:
-        q_center = 0.5 * (stations["P3"].q_rad + stations["P4"].q_rad)
-        q1_min, q1_max = min(q0[0], q1[0]), max(q0[0], q1[0])
-        if abs(q1[0] - q0[0]) > np.deg2rad(via_sweep_deg) and (q1_min < q_center[0] < q1_max):
-            planner.addWayPoint(q_center)
-    planner.addWayPoint(q1)
+    _append_station_leg_waypoints(planner, q0, q1, stations, via_sweep_deg=via_sweep_deg)
 
     t_nom = float(planner.computeTime())
     # Guard against zero-duration segments if start == goal
     return planner, max(t_nom, 1e-3)
+
+
+def plan_rolling_station_segments(
+    q_start: np.ndarray,
+    q_goal: np.ndarray,
+    q_next: np.ndarray,
+    dq_max: np.ndarray,
+    ddq_max: np.ndarray,
+    stations: Dict[str, Station],
+    via_sweep_deg: float = 55.0,
+) -> Tuple[SegmentedJointTrap, float, float]:
+    """Build a 2-leg rolling SegmentedJointTrap: (q_start -> q_goal -> q_next).
+
+    Returns (planner, t_leg1, t_total) so the runner can seamlessly transition
+    into Leg 2 at trajectory_time == t_leg1 without pausing at q_goal.
+    """
+    q0 = np.asarray(q_start, dtype=np.float64)
+    q1 = np.asarray(q_goal, dtype=np.float64)
+    q2 = np.asarray(q_next, dtype=np.float64)
+
+    planner = SegmentedJointTrap(Dq_max=dq_max, DDq_max=ddq_max)
+    planner.addWayPoint(q0)
+    _append_station_leg_waypoints(planner, q0, q1, stations, via_sweep_deg=via_sweep_deg)
+    n_leg1_segs = len(planner._wps) - 1
+    _append_station_leg_waypoints(planner, q1, q2, stations, via_sweep_deg=via_sweep_deg)
+
+    t_total = float(planner.computeTime())
+    t_leg1 = float(sum(seg["T_seg"] for seg in planner._segments[:n_leg1_segs]))
+    return planner, max(t_leg1, 1e-3), max(t_total, 1e-3)
 
 
 def extract_keypoint_positions(
@@ -408,12 +450,14 @@ class WaypointTaskManager:
         # Current active targets and episode geometry label
         self.r_start: str = "HOME"
         self.r_goal: str = "P1"
+        self.r_next: str = "P2"
         self.h_goal: str = "P5"
         self.human_phase: str = "REACH"
         self.scenario_class: str = "disjoint"
 
         # Indices / state flags for deterministic Tier 1 experiments
         self._r_cycle_idx = 0
+        self._r_lookahead_idx = 0
         self._h_cycle_idx = 0
         self._redir_triggered = False
 
@@ -424,9 +468,12 @@ class WaypointTaskManager:
         self._stall_timer_s = 0.0
         self._last_hand_pos: Optional[np.ndarray] = None
 
-        # Active single-segment joint trajectory and its nominal duration
+        # Active 2-leg rolling joint trajectory (current -> r_goal -> r_next)
         self.planner: Optional[SegmentedJointTrap] = None
         self.T_nom: float = 1.0
+        self.T_total: float = 1.0
+        self.last_switch_was_continuous: bool = False
+        self.last_switch_time_shift: float = 0.0
 
         # Per-episode KPI accumulators
         self.episode_id = 0
@@ -448,6 +495,63 @@ class WaypointTaskManager:
             ddq_max=self.ddq_max,
             stations=self.stations,
         )
+
+    def plan_rolling_segment(
+        self,
+        q_start: np.ndarray,
+        q_goal: np.ndarray,
+        q_next: np.ndarray,
+    ) -> Tuple[SegmentedJointTrap, float, float]:
+        """Build a 2-leg rolling SegmentedJointTrap (q_start -> q_goal -> q_next)."""
+        return plan_rolling_station_segments(
+            q_start=q_start,
+            q_goal=q_goal,
+            q_next=q_next,
+            dq_max=self.dq_max,
+            ddq_max=self.ddq_max,
+            stations=self.stations,
+        )
+
+    def _select_next_robot_station(self, from_station: str) -> str:
+        """Choose the lookahead station to follow `from_station`."""
+        if self.experiment_name in ("exp2a_disjoint", "exp2b_crossing", "exp2c_intrusion", "exp2d_redirection"):
+            default_cyc = ["P1", "P6"] if self.experiment_name == "exp2d_redirection" else ["P1", "P2"]
+            r_cyc = list(self.exp_cfg.get("robot_cycle", default_cyc))
+            self._r_lookahead_idx = (self._r_lookahead_idx + 1) % len(r_cyc)
+            return r_cyc[self._r_lookahead_idx]
+
+        # Stratified experiments (exp1, exp3): sample class and pick next station != from_station
+        classes = ["disjoint", "crossing", "opposing", "shared"]
+        probs = np.array([float(self.weights.get(c, 0.25)) for c in classes], dtype=float)
+        probs = probs / probs.sum()
+        desired = str(self.rng.choice(classes, p=probs))
+
+        left_pts = [n for n in self.station_names if self.stations[n].zone == "left"]
+        right_pts = [n for n in self.station_names if self.stations[n].zone == "right"]
+        others = [n for n in self.station_names if n != from_station] or self.station_names
+
+        if desired == "shared" and self.h_goal != from_station:
+            return self.h_goal
+
+        if desired == "disjoint":
+            h_zone = self.stations[self.h_goal].zone
+            pool = right_pts if h_zone == "left" else (left_pts if h_zone == "right" else others)
+            choices = [n for n in pool if n != from_station] or others
+            return str(self.rng.choice(choices))
+
+        if desired == "crossing":
+            from_zone = self.stations[from_station].zone
+            if from_zone == "left":
+                pool = right_pts
+            elif from_zone == "right":
+                pool = left_pts
+            else:
+                pool = left_pts + right_pts
+            choices = [n for n in pool if n != from_station] or others
+            return str(self.rng.choice(choices))
+
+        opposing_choices = [n for n in others if n != self.h_goal] or others
+        return str(self.rng.choice(opposing_choices))
 
     def initialize_first_segment(self, q_current: np.ndarray) -> Tuple[SegmentedJointTrap, float, str]:
         """Select initial (P_r, P_h) targets and plan the first segment from q_current."""
@@ -474,11 +578,19 @@ class WaypointTaskManager:
             self.r_start = "HOME"
             self.scenario_class = self._classify_pair(self.r_start, self.r_goal, self.h_goal)
 
+        self._r_lookahead_idx = 0
+        self.r_next = self._select_next_robot_station(self.r_goal)
         self.human_phase = "REACH"
         self._human_dwell_s = 0.0
         self._retreat_dwell_s = 0.0
         self._last_hand_pos = None
-        self.planner, self.T_nom = self.plan_segment(q_current, self.stations[self.r_goal].q_rad)
+        self.planner, self.T_nom, self.T_total = self.plan_rolling_segment(
+            q_current,
+            self.stations[self.r_goal].q_rad,
+            self.stations[self.r_next].q_rad,
+        )
+        self.last_switch_was_continuous = False
+        self.last_switch_time_shift = 0.0
         self._reset_episode_accumulators()
         cue_msg = self.format_human_cue()
         return self.planner, self.T_nom, cue_msg
@@ -582,27 +694,29 @@ class WaypointTaskManager:
             self.h_goal = str(self.rng.choice(choices or self.station_names))
         self.scenario_class = self._classify_pair(self.r_start, self.r_goal, self.h_goal)
 
-    def _advance_robot_target(self, q_curr: np.ndarray) -> None:
-        """Select the robot's next station and build a new single-segment trajectory."""
-        if self.experiment_name in ("exp2a_disjoint", "exp2b_crossing", "exp2c_intrusion"):
-            r_cyc = list(self.exp_cfg.get("robot_cycle", ["P1", "P2"]))
-            self._r_cycle_idx = (self._r_cycle_idx + 1) % len(r_cyc)
-            self.r_start = self.r_goal
-            self.r_goal = r_cyc[self._r_cycle_idx]
-            self.scenario_class = self._classify_pair(self.r_start, self.r_goal, self.h_goal)
-        elif self.experiment_name == "exp2d_redirection":
+    def _advance_robot_target(self, q_curr: np.ndarray, *, continuous: bool = True) -> None:
+        """Promote lookahead station (r_goal <- r_next), draw new r_next, and rebuild rolling 2-leg plan."""
+        self.r_start = self.r_goal
+        self.r_goal = self.r_next
+        self.r_next = self._select_next_robot_station(self.r_goal)
+
+        if self.experiment_name == "exp2d_redirection":
             r_cyc = list(self.exp_cfg.get("robot_cycle", ["P1", "P6"]))
-            self._r_cycle_idx = (self._r_cycle_idx + 1) % len(r_cyc)
-            self.r_start = self.r_goal
-            self.r_goal = r_cyc[self._r_cycle_idx]
             # Rearm mid-sweep redirection whenever robot starts a fresh sweep toward P1
             if self.r_goal == r_cyc[0]:
                 self._redir_triggered = False
             self.scenario_class = "crossing"
         else:
-            self._draw_stratified_pair(update_robot=True, update_human=False)
+            self.scenario_class = self._classify_pair(self.r_start, self.r_goal, self.h_goal)
 
-        self.planner, self.T_nom = self.plan_segment(q_curr, self.stations[self.r_goal].q_rad)
+        # Continuous rebase preserves exact (nominal_q, nominal_Dq, nominal_DDq) continuity across T_leg1;
+        # stall recovery replans from the robot's actual joint state q_curr.
+        q_leg1_start = self.stations[self.r_start].q_rad if continuous else q_curr
+        self.planner, self.T_nom, self.T_total = self.plan_rolling_segment(
+            q_leg1_start,
+            self.stations[self.r_goal].q_rad,
+            self.stations[self.r_next].q_rad,
+        )
 
     def _advance_human_target(self) -> str:
         """Select the human's next station and format the terminal cue string."""
@@ -764,22 +878,17 @@ class WaypointTaskManager:
             else:
                 self._retreat_dwell_s = 0.0
 
-        # 3. Robot completion check (requires trajectory finished AND joints settled)
-        q_goal = self.stations[self.r_goal].q_rad
-        pos_err = float(np.linalg.norm(q - q_goal))
-        vel_norm = float(np.linalg.norm(dq))
-        settled = (
-            trajectory_time >= self.T_nom
-            and pos_err <= self.robot_pos_tol
-            and vel_norm <= self.robot_vel_tol
-        )
-
+        # 3. Robot completion check via rolling trajectory progress (no resting settle gate)
         outcome: Optional[str] = None
-        if settled:
+        continuous_switch = False
+        consumed_t = 0.0
+        if trajectory_time >= self.T_nom:
             outcome = "COMPLETED"
+            continuous_switch = True
+            consumed_t = self.T_nom
         else:
             # Track prolonged scaling near zero as either SHARED_GOAL_YIELD or DEADLOCK
-            if scaling <= self.stall_scale_thresh and pos_err > self.robot_pos_tol:
+            if scaling <= self.stall_scale_thresh:
                 self._stall_timer_s += dt
             else:
                 self._stall_timer_s = 0.0
@@ -796,7 +905,9 @@ class WaypointTaskManager:
 
         if outcome is not None:
             completed_row = self._finalize_episode(outcome)
-            self._advance_robot_target(q)
+            self.last_switch_was_continuous = continuous_switch
+            self.last_switch_time_shift = consumed_t
+            self._advance_robot_target(q, continuous=continuous_switch)
             self._reset_episode_accumulators()
             return True, human_cue, completed_row
 

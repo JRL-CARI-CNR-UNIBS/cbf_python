@@ -50,7 +50,12 @@ from cbf_python.controllers.kernels.numba_kernels import append_cbf_rows_loop
 from cbf_python.trajectory.joint_interpolator import SegmentedJointTrap
 from cbf_python.utils.config_loader import load_yaml, populate_controller_config
 from cbf_python.utils.obstacle_generators import compute_required_d
-from cbf_python.utils.optimization_helpers import run_episode_with_timeout
+from cbf_python.utils.optimization_helpers import (
+    compute_closed_loop_settling,
+    lambda_pos_from_tau_exact,
+    max_overdamped_lambda_acc,
+    run_episode_with_timeout,
+)
 from cbf_python.utils.simulation_helpers import (
     HOME,
     UR10E_JOINTS,
@@ -624,6 +629,27 @@ def run_multi_scenario_slice(
     }
 
 
+def _resolve_tau_exact_range(
+    h_target: float,
+    v_rel_target: float,
+    ranges: Dict[str, Any],
+) -> Tuple[float, float]:
+    """Resolve regime-aware ``(tau_lo, tau_hi)`` bounds [s] for one ``(h, v_rel)`` cell."""
+    tau_base = [float(x) for x in ranges.get("tau_exact", [0.1, 3.0])]
+    lo, hi = tau_base[0], tau_base[1]
+
+    if (h_target >= 0.15 or v_rel_target >= 0.0) and ranges.get("tau_exact_safe_max") is not None:
+        hi = float(ranges["tau_exact_safe_max"])
+    elif (h_target <= 0.03 and v_rel_target < 0.0) and ranges.get("tau_exact_close_max") is not None:
+        hi = float(ranges["tau_exact_close_max"])
+
+    if lo <= 0.0 or hi <= lo:
+        raise ValueError(
+            f"Invalid tau_exact bounds ({lo}, {hi}) for cell (h={h_target}, v_rel={v_rel_target})."
+        )
+    return lo, hi
+
+
 def make_slice_objective(
     h_target: float,
     v_rel_target: float,
@@ -638,12 +664,17 @@ def make_slice_objective(
 
     Decision Variables & Tube Scaling
     ---------------------------------
-    Positive QP parameters ``(lambda_pos, lambda_vel, lambda_acc, gamma)`` are sampled
-    in log-space across decades relative to the canonical gauge weight
-    ``episode.lambda_scaling`` (default ``1.0``), unless ``lambda_scaling`` is explicitly
-    enabled in ``ranges``. Under hard tube (``use_soft_tube=False``), ``delta_deg`` is
-    typically fixed via ``episode.delta_deg`` (unless explicitly enabled in ``ranges``)
-    and scaled along the UR10e chain as ``[1, 1, 2, 2, 4, 4]`` from shoulder to wrist.
+    Positive QP parameters are sampled in log-space relative to the canonical gauge
+    weight ``episode.lambda_scaling`` (default ``1.0``), unless ``lambda_scaling`` is
+    explicitly enabled in ``ranges``. By default (when ``tau_exact`` is configured, or
+    when neither ``lambda_pos`` nor ``lambda_acc`` is specified), ``(lambda_vel,
+    tau_exact, acc_ratio, gamma)`` are sampled and ``(lambda_pos, lambda_acc)`` are
+    derived analytically so every trial is strictly overdamped (``zeta = 1.0``) with
+    exact closed-loop settling time ``tau_exact`` at rest; legacy YAMLs specifying
+    ``lambda_pos`` / ``lambda_acc`` without ``tau_exact`` remain supported. Under hard
+    tube (``use_soft_tube=False``), ``delta_deg`` is typically fixed via
+    ``episode.delta_deg`` (unless explicitly enabled in ``ranges``) and scaled along
+    the UR10e chain as ``[1, 1, 2, 2, 4, 4]`` from shoulder to wrist.
     """
     ep_cfg = opt_cfg.get("episode", {})
     Tc = float(ep_cfg.get("Tc", 0.002))
@@ -654,6 +685,7 @@ def make_slice_objective(
 
     ranges = opt_cfg.get("ranges", {})
     ctrl_overrides = opt_cfg.get("controller", {})
+    use_tau_param = ("tau_exact" in ranges) or ("lambda_pos" not in ranges and "lambda_acc" not in ranges)
 
     try:
         base_defaults = load_yaml("controller_defaults.yaml")
@@ -669,14 +701,30 @@ def make_slice_objective(
         populate_controller_config(cfg, merged_ctrl)
         cfg.Tc = Tc
 
-        p_r = [float(x) for x in ranges.get("lambda_pos", [1.0, 20000.0])]
         v_r = [float(x) for x in ranges.get("lambda_vel", [2.0e-5, 25.0])]
-        a_r = [float(x) for x in ranges.get("lambda_acc", [1.0e-9, 1.0e-4])]
         g_r = [float(x) for x in ranges.get("gamma", [0.5, 15.0])]
 
-        cfg.lambda_pos = trial.suggest_float("lambda_pos", p_r[0], p_r[1], log=True)
         cfg.lambda_vel = trial.suggest_float("lambda_vel", v_r[0], v_r[1], log=True)
-        cfg.lambda_acc = trial.suggest_float("lambda_acc", a_r[0], a_r[1], log=True)
+        if use_tau_param:
+            tau_lo, tau_hi = _resolve_tau_exact_range(h_target, v_rel_target, ranges)
+            tau_target = trial.suggest_float("tau_exact", tau_lo, tau_hi, log=True)
+            acc_ratio_range = [float(x) for x in ranges.get("acc_ratio", [1.0e-6, 0.95])]
+            acc_ratio_hi = min(0.99, acc_ratio_range[1])
+            acc_ratio_lo = (
+                min(acc_ratio_hi * 0.1, acc_ratio_range[0])
+                if acc_ratio_range[0] >= acc_ratio_hi
+                else acc_ratio_range[0]
+            )
+            acc_ratio = trial.suggest_float("acc_ratio", acc_ratio_lo, acc_ratio_hi, log=True)
+            c_max_acc = max_overdamped_lambda_acc(tau_target, cfg.lambda_vel, Tc)
+            cfg.lambda_acc = float(acc_ratio * c_max_acc)
+            cfg.lambda_pos = lambda_pos_from_tau_exact(tau_target, cfg.lambda_vel, cfg.lambda_acc, Tc)
+        else:
+            p_r = [float(x) for x in ranges.get("lambda_pos", [1.0, 20000.0])]
+            a_r = [float(x) for x in ranges.get("lambda_acc", [1.0e-9, 1.0e-4])]
+            cfg.lambda_pos = trial.suggest_float("lambda_pos", p_r[0], p_r[1], log=True)
+            cfg.lambda_acc = trial.suggest_float("lambda_acc", a_r[0], a_r[1], log=True)
+
         if "lambda_scaling" in ranges:
             s_r = [float(x) for x in ranges["lambda_scaling"]]
             cfg.lambda_scaling = trial.suggest_float("lambda_scaling", s_r[0], s_r[1], log=True)
@@ -698,6 +746,20 @@ def make_slice_objective(
         cfg.delta_q_max[0:2] = np.deg2rad(np.array([1, 1], dtype=np.float64) * delta_deg)
         cfg.delta_q_max[2:4] = np.deg2rad(np.array([1, 1], dtype=np.float64) * delta_deg) * 2.0
         cfg.delta_q_max[4:6] = np.deg2rad(np.array([1, 1], dtype=np.float64) * delta_deg) * 4.0
+
+        # Store canonical weights and exact closed-loop settling metadata before simulation
+        # so downstream tools (build_gpr_dataset.py) always have them even if a trial fails.
+        tau_exact_s, is_osc, damping_zeta = compute_closed_loop_settling(
+            cfg.lambda_pos, cfg.lambda_vel, cfg.lambda_acc, Tc
+        )
+        trial.set_user_attr("lambda_pos", float(cfg.lambda_pos))
+        trial.set_user_attr("lambda_vel", float(cfg.lambda_vel))
+        trial.set_user_attr("lambda_acc", float(cfg.lambda_acc))
+        trial.set_user_attr("lambda_scaling", float(cfg.lambda_scaling))
+        trial.set_user_attr("delta_deg", float(delta_deg))
+        trial.set_user_attr("tau_exact_s", float(tau_exact_s))
+        trial.set_user_attr("is_oscillatory", bool(is_osc))
+        trial.set_user_attr("damping_zeta", float(damping_zeta))
 
         # Execute in an isolated child process with hard timeout so stalled or crashing
         # trials return worst-case sentinel penalties instead of aborting the study.
@@ -725,8 +787,6 @@ def make_slice_objective(
         trial.set_user_attr("v_rel_initial", float(res["v_rel_initial"]))
         trial.set_user_attr("h_initial_err_max", float(res["h_initial_err_max"]))
         trial.set_user_attr("v_rel_initial_err_max", float(res["v_rel_initial_err_max"]))
-        trial.set_user_attr("delta_deg", float(delta_deg))
-        trial.set_user_attr("lambda_scaling", float(cfg.lambda_scaling))
         trial.set_user_attr("mean_scaling", float(res["mean_scaling"]))
         trial.set_user_attr("cartesian_error_mean_m", float(res["mean_cart_err"]))
         trial.set_user_attr("joint_traj_err_rad", float(res["mean_traj_err"]))
@@ -808,6 +868,16 @@ def main(config_file: str = "optimization_gpr.yaml", argv: Optional[List[str]] =
         if "lambda_scaling" in ranges
         else f"fixed={float(ep_cfg.get('lambda_scaling', 1.0))}"
     )
+    use_tau_param = ("tau_exact" in ranges) or ("lambda_pos" not in ranges and "lambda_acc" not in ranges)
+    if use_tau_param:
+        tau_base = [float(x) for x in ranges.get("tau_exact", [0.1, 3.0])]
+        tau_safe = ranges.get("tau_exact_safe_max")
+        tau_close = ranges.get("tau_exact_close_max")
+        param_mode = (
+            f"tau_exact+acc_ratio (base={tau_base}, safe_max={tau_safe}, close_max={tau_close})"
+        )
+    else:
+        param_mode = "legacy(lambda_pos, lambda_acc)"
     print(f"=== Starting GPR Grid Optimization across {len(all_grid_points)} Regimes ===")
     print(
         f"Controller: soft_tube={cfg_preview.use_soft_tube}, beta={cfg_preview.beta}, "
@@ -815,6 +885,7 @@ def main(config_file: str = "optimization_gpr.yaml", argv: Optional[List[str]] =
         f"use_capsules={cfg_preview.use_capsules}, links={cfg_preview.robot_links}, "
         f"delta_deg={delta_mode}, lambda_scaling={scaling_mode}"
     )
+    print(f"Parameterization: {param_mode}")
     print(f"Ensemble: duration={duration:.2f}s x {len(scenarios)} scenarios")
     print(f"h values ({len(h_values)}): {h_values}")
     print(f"v_rel values ({len(v_rel_values)}): {v_rel_values}")

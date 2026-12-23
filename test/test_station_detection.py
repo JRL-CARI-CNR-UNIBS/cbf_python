@@ -898,3 +898,102 @@ def test_load_export_best_trials_config():
     )
     assert "--config" in res.stdout
     assert "--allow-osc" in res.stdout
+
+
+def test_rolling_lookahead_planner_continuous_and_no_settle_stall():
+    """Rolling 2-leg planner transitions continuously with zero settling stall and exact motion-law continuity."""
+    from cbf_python.utils.config_loader import load_yaml
+    from cbf_python.utils.waypoint_task_manager import load_stations
+
+    prog_cfg = load_yaml("hri_validation_program.yaml")
+    stations = load_stations(prog_cfg)
+    tm_cfg = dict(prog_cfg["task_manager"])
+    obs_far = np.tile(np.array([[1.20, 0.50, 1.00]]), (18, 1))
+
+    for exp_name in ("exp3_stratified_live", "exp2d_redirection"):
+        exp_cfg = dict(prog_cfg["experiments"][exp_name])
+        mgr = WaypointTaskManager(
+            experiment_name=exp_name,
+            stations=stations,
+            exp_cfg=exp_cfg,
+            tm_cfg=tm_cfg,
+            dq_max=np.ones(6),
+            ddq_max=np.ones(6),
+            seed_override=2026,
+        )
+        mgr.initialize_first_segment(HOME)
+        assert mgr.T_total > mgr.T_nom
+        assert mgr.r_next != mgr.r_goal
+
+        old_t_nom = mgr.T_nom
+        old_goal = mgr.r_goal
+        old_next = mgr.r_next
+        delta_t = 0.001
+        q_pre, dq_pre, ddq_pre = mgr.planner.getMotionLaw(old_t_nom + delta_t)
+
+        # Intentionally deflect q by 0.06 rad (> 0.02 tol) and give nonzero dq (norm ~0.245 > 0.05)
+        q_deflected = stations[old_goal].q_rad + 0.06 * np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        dq_moving = np.full(6, 0.10)
+        switched, _, ep_row = mgr.step_update(
+            dt=0.002,
+            q=q_deflected,
+            dq=dq_moving,
+            ee_pos=np.array([0.25, 0.0, 1.40]),
+            obs_pos=obs_far,
+            human_hand_pos=obs_far[:1],
+            trajectory_time=old_t_nom + delta_t,
+            scaling=1.0,
+            h_min_step=1.0,
+            slack=np.zeros(6),
+            unfeasible_status="FEASIBLE",
+        )
+        assert switched is True
+        assert ep_row is not None and ep_row["outcome"] == "COMPLETED"
+        assert mgr.last_switch_was_continuous is True
+        assert abs(mgr.last_switch_time_shift - old_t_nom) < 1e-12
+        assert mgr.r_start == old_goal
+        assert mgr.r_goal == old_next
+        assert mgr.r_next != mgr.r_goal
+
+        # Verify bit-for-bit motion-law continuity across the rolling rebase
+        q_post, dq_post, ddq_post = mgr.planner.getMotionLaw(delta_t)
+        np.testing.assert_allclose(q_post, q_pre, atol=1e-12)
+        np.testing.assert_allclose(dq_post, dq_pre, atol=1e-12)
+        np.testing.assert_allclose(ddq_post, ddq_pre, atol=1e-12)
+
+    # Verify stall/shared-goal yield BEFORE T_nom replans from actual robot q (non-continuous)
+    exp_cfg = dict(prog_cfg["experiments"]["exp3_stratified_live"])
+    mgr_s = WaypointTaskManager(
+        experiment_name="exp3_stratified_live",
+        stations=stations,
+        exp_cfg=exp_cfg,
+        tm_cfg=tm_cfg,
+        dq_max=np.ones(6),
+        ddq_max=np.ones(6),
+        seed_override=2026,
+    )
+    mgr_s.initialize_first_segment(HOME)
+    q_stuck = HOME + 0.05
+    stall_steps = int(np.ceil(float(tm_cfg.get("stall_timeout_s", 3.0)) / 0.1)) + 1
+    switched_s = False
+    ep_s = None
+    for _ in range(stall_steps):
+        switched_s, _, ep_s = mgr_s.step_update(
+            dt=0.1,
+            q=q_stuck,
+            dq=np.zeros(6),
+            ee_pos=np.array([0.25, 0.0, 1.40]),
+            obs_pos=obs_far,
+            human_hand_pos=obs_far[:1],
+            trajectory_time=0.2,
+            scaling=0.0,
+            h_min_step=0.5,
+            slack=np.zeros(6),
+            unfeasible_status="FEASIBLE",
+        )
+        if switched_s:
+            break
+    assert switched_s is True
+    assert ep_s is not None and ep_s["outcome"] in ("SHARED_GOAL_YIELD", "DEADLOCK")
+    assert mgr_s.last_switch_was_continuous is False
+    np.testing.assert_allclose(mgr_s.planner.getMotionLaw(0.0)[0], q_stuck, atol=1e-12)

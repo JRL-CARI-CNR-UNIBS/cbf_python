@@ -516,13 +516,19 @@ def main() -> None:
             if switched:
                 pub.publish_episode(ep_row)
                 planner = task_mgr.planner
-                # Bumpless transition at rest: reset segment clock (nom_dq(0)==0 so Dtrajectory_time=1.0 is smooth)
-                ctrl.trajectory_time = 0.0
-                ctrl.Dtrajectory_time = 1.0
-                ctrl.DDtrajectory_time = 0.0
+                if task_mgr.last_switch_was_continuous:
+                    # Seamless rolling rebase: preserve exact fractional progress & active scaling
+                    ctrl.trajectory_time = max(0.0, ctrl.trajectory_time - task_mgr.last_switch_time_shift)
+                else:
+                    # Replanned from actual robot q after SHARED_GOAL_YIELD / DEADLOCK at rest
+                    ctrl.trajectory_time = 0.0
+                    ctrl.Dtrajectory_time = 1.0
+                    ctrl.DDtrajectory_time = 0.0
+                    ctrl.check_delta = False
+                    ctrl.delta_q_max = np.copy(cfg.delta_q_max)
                 print(
                     f"[Episode {ep_row['episode_id']:02d} | {ep_row['outcome']}] "
-                    f"{ep_row['P_r_start']}->{ep_row['P_r_goal']} (H={ep_row['P_h_goal']}, {ep_row['scenario_class']}) | "
+                    f"{ep_row['P_r_start']}->{ep_row['P_r_goal']} (next={task_mgr.r_next}, H={ep_row['P_h_goal']}, {ep_row['scenario_class']}) | "
                     f"ratio={ep_row['time_ratio']:.2f} | h_min={ep_row['h_min_m']:+.3f}m | max_eps={ep_row['max_eps_rad']:.4f}"
                 )
 
@@ -530,7 +536,7 @@ def main() -> None:
             if viz_daemon:
                 hud = (
                     f"Exp: {args.exp} ({args.controller})\n"
-                    f"H target: {task_mgr.h_goal} | R: {task_mgr.r_start}->{task_mgr.r_goal}\n"
+                    f"H target: {task_mgr.h_goal} | R: {task_mgr.r_start}->{task_mgr.r_goal} (next: {task_mgr.r_next})\n"
                     f"h_min: {h_true:+.3f} m | scale: {out['Dtrajectory_time']:.2f}"
                 )
                 viz_daemon.push_state(
