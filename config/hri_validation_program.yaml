@@ -67,7 +67,7 @@ controller:
   # --- Soft tube & joint limits ---
   use_soft_tube: false
   lambda_tube: 1.0e5
-  delta_deg: 4.5
+  delta_deg: 6
   # Joint velocity limits (rad/s) and acceleration limits (rad/s^2)
   Dq_max: [3.14159265, 3.14159265, 3.14159265, 6.28318531, 6.28318531, 6.28318531]
   DDq_max: [15.70796327, 15.70796327, 15.70796327, 31.41592654, 31.41592654, 31.41592654]
@@ -81,8 +81,8 @@ controller:
 
   # --- Optimal QP weights loaded from Optuna CSV ---
   load_from_csv: true
-  params_filename: "params_csv/best_trials_capsule_fast_settle.csv"
-  rank: 2
+  params_filename: "params_csv/best_trials_tau_low_performance.csv"
+  rank: 1
   # Optional: select a specific Optuna trial ID instead of rank (and comment out rank):
   # trial_number: 8375
 
