@@ -6,7 +6,7 @@ database:
   sqlite_path: "optuna_study.db"
 
 study:
-  name_prefix: "params_optimal_capsule"
+  name_prefix: "params_optimal_tau_low"
   n_trials: 10000
   n_jobs: 4
   timeout: 600.0

@@ -900,6 +900,146 @@ def test_load_export_best_trials_config():
     assert "--allow-osc" in res.stdout
 
 
+def test_export_best_trials_includes_tau_in_cost(tmp_path, capsys):
+    """tau_exact_s is normalized as a minimization term in calculated_cost and utility_percentage."""
+    import optuna
+    import pandas as pd
+    import pytest
+    from cbf_python.scripts.export_best_trials import export_best_trials, resolve_tau_weight
+    from cbf_python.utils.optimization_helpers import lambda_pos_from_tau_exact
+
+    # 1. Alias matching and omitted-key default
+    assert resolve_tau_weight({"tau_exact": 1.5}, 5) == pytest.approx(1.5)
+    assert resolve_tau_weight({"tau_c": 2.0}, 5) == pytest.approx(2.0)
+    assert resolve_tau_weight({"tau_exact_s": 0.7}, 5) == pytest.approx(0.7)
+    assert resolve_tau_weight({"tau": 3.0}, 5) == pytest.approx(3.0)
+    assert resolve_tau_weight({"safety_penetration": 3.0, "scaling": 1.5}, 5) == pytest.approx(0.0)
+    assert resolve_tau_weight([3.0, 1.5, 1.0, 1.0, 3.0, 2.5], 5) == pytest.approx(2.5)
+    assert resolve_tau_weight([3.0, 1.5, 1.0, 1.0, 3.0], 5) == pytest.approx(0.0)
+
+    # 2. Build a synthetic Optuna SQLite study with identical objectives and distinct tau_exact
+    db_file = tmp_path / "tau_cost_test.db"
+    storage_url = f"sqlite:///{db_file}"
+    study_name = "tau_cost_study"
+    tc = 0.002
+    lv = 1.0
+    la = 1e-6
+    values = [0.001, 0.9, 1.0, 0.01, 0.0]
+
+    study = optuna.create_study(
+        study_name=study_name,
+        storage=storage_url,
+        directions=["minimize", "maximize", "minimize", "minimize", "minimize"],
+    )
+    study.set_metric_names([
+        "safety_penetration_m",
+        "mean_scaling",
+        "normalized_jerk",
+        "cartesian_error_m",
+        "unfeasible_count",
+    ])
+
+    def _add_trial(tau_target: float) -> None:
+        lp = lambda_pos_from_tau_exact(tau_target, lv, la, Tc=tc)
+        ft = optuna.trial.create_trial(
+            params={
+                "gamma": 1.0,
+                "lambda_pos": float(lp),
+                "lambda_vel": float(lv),
+                "lambda_acc": float(la),
+                "lambda_scaling": 1.0,
+            },
+            distributions={
+                "gamma": optuna.distributions.FloatDistribution(0.1, 10.0),
+                "lambda_pos": optuna.distributions.FloatDistribution(1e-6, 1e12, log=True),
+                "lambda_vel": optuna.distributions.FloatDistribution(0.1, 10.0),
+                "lambda_acc": optuna.distributions.FloatDistribution(1e-9, 1.0, log=True),
+                "lambda_scaling": optuna.distributions.FloatDistribution(0.1, 10.0),
+            },
+            values=values,
+        )
+        study.add_trial(ft)
+
+    for tau_val in (0.2, 1.0, 2.0):
+        _add_trial(tau_val)
+
+    base_weights = {
+        "safety_penetration": 3.0,
+        "scaling": 1.5,
+        "smoothness": 1.0,
+        "trajectory_error": 1.0,
+        "unfeasible_count": 3.0,
+    }
+
+    # 3. With tau_exact weight = 2.0, fastest tau ranks first and spans [0, 1]
+    out_csv = tmp_path / "out_with_tau.csv"
+    df_tau = export_best_trials(
+        db_path=storage_url,
+        study_name=study_name,
+        output_csv=str(out_csv),
+        top_n=10,
+        weights={**base_weights, "tau_exact": 2.0},
+        tc=tc,
+        sort_by="utility",
+    )
+    saved_df = pd.read_csv(out_csv)
+    assert "norm_tau_exact_s" in df_tau.columns
+    assert "norm_tau_exact_s" in saved_df.columns
+    assert len(df_tau) == 3
+    # Note: constant objectives currently yield norm=1.0 for max and 0.0 for min in
+    # export_best_trials.py, so the base score across all 3 trials is 1.5 (scaling only).
+    base_score = 1.5
+    total_w_with_tau = sum(base_weights.values()) + 2.0
+    assert df_tau.iloc[0]["tau_exact_s"] == pytest.approx(0.2, rel=1e-2)
+    assert df_tau.iloc[0]["norm_tau_exact_s"] == pytest.approx(1.0)
+    assert df_tau.iloc[0]["calculated_cost"] == pytest.approx(base_score + 2.0)
+    assert df_tau.iloc[0]["utility_percentage"] == pytest.approx((base_score + 2.0) / total_w_with_tau * 100.0)
+    assert df_tau.iloc[-1]["tau_exact_s"] == pytest.approx(2.0, rel=1e-2)
+    assert df_tau.iloc[-1]["norm_tau_exact_s"] == pytest.approx(0.0)
+    assert df_tau.iloc[-1]["calculated_cost"] == pytest.approx(base_score)
+    assert df_tau.iloc[-1]["calculated_cost"] < df_tau.iloc[0]["calculated_cost"]
+    assert df_tau.iloc[-1]["utility_percentage"] < df_tau.iloc[0]["utility_percentage"]
+
+    # 4. With tau_exact weight = 0.0, norm_tau_exact_s is omitted and all 3 trials tie
+    out_csv_no_tau = tmp_path / "out_no_tau.csv"
+    df_no_tau = export_best_trials(
+        db_path=storage_url,
+        study_name=study_name,
+        output_csv=str(out_csv_no_tau),
+        top_n=10,
+        weights={**base_weights, "tau_exact": 0.0},
+        tc=tc,
+        sort_by="utility",
+    )
+    assert "norm_tau_exact_s" not in df_no_tau.columns
+    expected_no_tau = base_score / sum(base_weights.values()) * 100.0
+    assert df_no_tau["utility_percentage"].tolist() == pytest.approx([expected_no_tau] * 3)
+
+    # 5. Outlier tau=50.0 with max_tau=3.0 must not compress surviving trials' norm_tau_exact_s
+    _add_trial(50.0)
+    capsys.readouterr()
+    out_csv_bounded = tmp_path / "out_bounded_tau.csv"
+    df_bounded = export_best_trials(
+        db_path=storage_url,
+        study_name=study_name,
+        output_csv=str(out_csv_bounded),
+        top_n=10,
+        weights={**base_weights, "tau_exact": 2.0},
+        tc=tc,
+        max_tau=3.0,
+        sort_by="utility",
+    )
+    out = capsys.readouterr().out
+    assert "Fallback/Outlier Filters" in out
+    assert "Post-Filters" in out
+    assert "max_tau (tau_exact_s <= 3)" in out
+    assert "excluded:      1 (total violating:      1) | remaining: 3" in out
+    assert "Deduplication (rounded params): excluded 0 duplicate trials | remaining: 3" in out
+    assert len(df_bounded) == 3
+    assert df_bounded["norm_tau_exact_s"].max() == pytest.approx(1.0)
+    assert df_bounded["norm_tau_exact_s"].min() == pytest.approx(0.0)
+
+
 def test_rolling_lookahead_planner_continuous_and_no_settle_stall():
     """Rolling 2-leg planner transitions continuously with zero settling stall and exact motion-law continuity."""
     from cbf_python.utils.config_loader import load_yaml

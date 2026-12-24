@@ -24,16 +24,16 @@
 input:
   # Path to the Optuna SQLite database (relative to the cbf_python package root,
   # or an absolute path), or a full SQLAlchemy URL (e.g. postgresql+psycopg2://...).
-  db_path: "dbs/params_optimal_no_soft_tube.db"
+  db_path:  "postgresql+psycopg2://optuna:optuna_pw@localhost:5432/optuna_db"
 
   # Optuna study name to load from the database.
   # Set to `null` to automatically pick the study with the most trials.
   # Example: "params_optimal_capsule_20261114-172233"
-  study_name: null
+  study_name: "params_optimal_tau_low_20261223-192935"
 
 output:
   # Destination CSV file path (relative to the cbf_python package root, or absolute).
-  csv_path: "params_csv/best_trials_capsule_fast_settle.csv"
+  csv_path: "params_csv/best_trials_tau_low_smoothness.csv"
 
   # Maximum number of deduplicated trials to export.
   top_n: 15
@@ -42,7 +42,7 @@ output:
   #   - "tau"     : fastest closed-loop settling time `tau_exact_s` first
   #                 (ties broken by highest `utility_percentage`)
   #   - "utility" : highest weighted `utility_percentage` first
-  sort_by: "tau"
+  sort_by: "utility"
 
 controller:
   # Control loop sampling period [s] used to compute the exact discrete-time
@@ -57,7 +57,7 @@ filters:
 
   # Upper cutoff for spatial error / penetration objectives when `filter_fallbacks`
   # is true (trials with values >= this threshold are excluded as crashes).
-  fallback_penalty_threshold: 5.0
+  fallback_penalty_threshold: 500.0
 
   # Maximum allowed exact closed-loop settling time `tau_exact_s` [s].
   # Lower values ensure the robot converges quickly to station goals and exits
@@ -66,32 +66,36 @@ filters:
 
   # When true, exclude underdamped / oscillatory trials (complex closed-loop poles).
   # Set to `false` (or pass `--allow-osc`) to include oscillatory trials.
-  no_osc: true
+  no_osc: false
 
   # Maximum allowed safety penetration objective [m] (e.g. 0.0 = strictly zero
   # penetration, 0.011 = up to ~1.1 cm composite penetration).
   # Set to `null` to disable this filter.
-  max_pen: 0.011
+  max_pen: 10.011
 
   # Maximum allowed unfeasible step count.
   # When set, this also overrides the default 900 outlier cutoff during normalization.
   # Set to `null` to fall back to the default 900 cutoff.
-  max_unfeasible: 2500
+  max_unfeasible: 250000
 
 # Objective weights used in the weighted sum utility score.
 # Relative ratios matter (they are divided by sum(weights) to form utility_percentage).
 weights:
   # Minimize: composite CBF barrier penetration depth [m] (highest priority).
-  safety_penetration: 3.0
+  safety_penetration: 1.5
 
   # Maximize: mean nominal trajectory progression rate dot{xi} in [0, 1].
-  scaling: 1.5
+  scaling: 2.5
 
   # Minimize: normalized joint jerk + velocity-reversal oscillation index.
-  smoothness: 1.0
+  smoothness: 2.0
 
   # Minimize: mean Cartesian end-effector tracking error [m].
   trajectory_error: 1.0
 
   # Minimize: count of QP infeasible / emergency-braking (or recovering) steps.
-  unfeasible_count: 3.0
+  unfeasible_count: 1.0
+
+  # Minimize: exact discrete closed-loop settling time constant tau_exact_s [s]
+  # (derived from lambda_pos, lambda_vel, lambda_acc, Tc). Set to 0.0 to disable.
+  tau_exact: 0.5
