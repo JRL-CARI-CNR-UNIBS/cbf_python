@@ -208,6 +208,8 @@ def populate_controller_config(
         cfg.ssm_use_measured_velocity = bool(data["ssm_use_measured_velocity"])
     if "cbf_uncertainty_mode" in data:
         cfg.cbf_uncertainty_mode = str(data["cbf_uncertainty_mode"])
+    if "cbf_mode" in data:
+        cfg.cbf_mode = str(data["cbf_mode"])
 
     if "Dq_max" in data:
         cfg.Dq_max = np.array(data["Dq_max"], dtype=np.float64)

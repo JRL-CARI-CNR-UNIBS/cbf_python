@@ -137,10 +137,13 @@ def main() -> None:
     parser.add_argument(
         "--controller",
         default="optimal",
-        choices=["optimal", "ssm", "ssm_meas_vel", "nominal"],
+        choices=["optimal", "ssm_cbf", "ssm_cbf_fixed", "ssm", "ssm_meas_vel", "nominal"],
         help=(
-            "Controller mode: 'optimal' (CBF-QP), 'ssm' (ISO 10218 classical velocity scaling, "
-            "worst-case v_h), 'ssm_meas_vel' (ISO 10218 velocity scaling with measured v_h), "
+            "Controller mode: 'optimal' (predictive Robust CBF-QP), "
+            "'ssm_cbf' (classical ISO 10218 SSM-CBF with monitored v_h, a_h=0, static margin), "
+            "'ssm_cbf_fixed' (classical ISO 10218 SSM-CBF with constant v_h, a_h=0, static margin), "
+            "'ssm' (ISO 10218 velocity scaling, worst-case v_h), "
+            "'ssm_meas_vel' (ISO 10218 velocity scaling with measured v_h), "
             "or 'nominal' (unfiltered, offline only)."
         ),
     )
@@ -241,6 +244,11 @@ def main() -> None:
     elif args.controller == "ssm":
         cfg.ssm_use_measured_velocity = False
 
+    if args.controller == "ssm_cbf":
+        cfg.cbf_mode = "ssm_cbf"
+    elif args.controller == "ssm_cbf_fixed":
+        cfg.cbf_mode = "ssm_cbf_fixed"
+
     delta_deg = float(
         csv_meta.get("delta_deg")
         if (csv_meta and csv_meta.get("delta_deg") is not None)
@@ -251,7 +259,7 @@ def main() -> None:
     cfg.delta_q_max[2:4] = np.deg2rad(np.array([1.0, 1.0]) * delta_deg) * 2.0
     cfg.delta_q_max[4:6] = np.deg2rad(np.array([1.0, 1.0]) * delta_deg) * 4.0
 
-    use_cbf = args.controller == "optimal"
+    use_cbf = args.controller in ("optimal", "ssm_cbf", "ssm_cbf_fixed")
     ctrl = BCFOptimalController(model_wrapper=mw, cfg=cfg, useCbf=use_cbf, keypoint_to_log=-1)
 
     # Create task manager handling station scheduling, arrival detection, and episode KPIs
@@ -341,6 +349,7 @@ def main() -> None:
         "rank": csv_meta.get("rank") if csv_meta else ctrl_cfg.get("rank"),
         "trial_number": csv_meta.get("trial_number") if csv_meta else ctrl_cfg.get("trial_number"),
         "cbf_uncertainty_mode": cfg.cbf_uncertainty_mode,
+        "cbf_mode": cfg.cbf_mode,
         "C_0": float(cfg.C_0),
         "beta": float(cfg.beta),
         "T_f_bar": float(cfg.T_f_bar),
@@ -393,8 +402,8 @@ def main() -> None:
     max_y_guard = float(tm_cfg.get("max_abs_y_guardrail_m", 0.90))
 
     print(
-        f"\n=== Running {args.exp} | controller={args.controller} | uncertainty={cfg.cbf_uncertainty_mode} "
-        f"| bridge={use_bridge} | duration={duration:.1f}s ==="
+        f"\n=== Running {args.exp} | controller={args.controller} | cbf_mode={cfg.cbf_mode} "
+        f"| uncertainty={cfg.cbf_uncertainty_mode} | bridge={use_bridge} | duration={duration:.1f}s ==="
     )
     print(f"ROS telemetry publishing -> {'ON (hri_logger_node)' if publish_ros_topics else 'OFF (--no-ros-logs)'}")
     print(init_cue)

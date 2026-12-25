@@ -489,9 +489,16 @@ def compute_h_lie_grad_tau_numba(
     r_total: float = 0.0,
     e_axis: np.ndarray = np.zeros(3, dtype=np.float64),
     dv_link_over_L: np.ndarray = np.zeros(3, dtype=np.float64),
+    ssm_cbf_mode: int = 0,
+    ssm_human_max_speed: float = 1.6,
 ):
     """
     Compute barrier margin h, Lie derivatives, feature gradient, tau*, branch_id, and a_h.
+
+    ssm_cbf_mode:
+        0: predictive stopping-horizon CBF (proposed)
+        1: classical ISO 10218 SSM-CBF with monitored human closing velocity v_h_app = max(0, v_h), a_h = 0
+        2: classical ISO 10218 SSM-CBF with constant worst-case human speed v_h_app = ssm_human_max_speed, a_h = 0
     """
     r0 = translation_bt[0] - obs_pos[0]
     r1 = translation_bt[1] - obs_pos[1]
@@ -515,16 +522,29 @@ def compute_h_lie_grad_tau_numba(
     v_h = u0 * v_obs[0] + u1 * v_obs[1] + u2 * v_obs[2]
     a_h = u0 * obs_acc[0] + u1 * obs_acc[1] + u2 * obs_acc[2]
 
-    # Evaluate predictive stopping-horizon barrier, feature-space gradient, and active minimizer
-    h, Jh_psi, t_star, branch_id = h_jacobian_and_tau_numba(d, v_r, v_h, a_h, Tr, a_s, C, atol, tc)
+    if ssm_cbf_mode == 1 or ssm_cbf_mode == 2:
+        v_h_app = (v_h if v_h > 0.0 else 0.0) if ssm_cbf_mode == 1 else ssm_human_max_speed
+        h, Jh_psi, t_star, branch_id = h_jacobian_and_tau_numba(d, v_r, v_h_app, 0.0, Tr, a_s, C, atol, tc)
+        Jh_psi[3] = 0.0
+        if ssm_cbf_mode == 2 or v_h <= 0.0:
+            Jh_psi[2] = 0.0
 
-    # Fast contraction of feature Jacobian with system drift f and input matrix g
-    Jpsi_f, Jpsi_g = jacobian_psi_times_fg_fast_numba(
-        translation_bt, obs_pos, vel_lineare, v_obs, obs_acc, atol, e_axis, dv_link_over_L
-    )
+        zero3 = np.zeros(3, dtype=np.float64)
+        Jpsi_f, Jpsi_g = jacobian_psi_times_fg_fast_numba(
+            translation_bt, obs_pos, vel_lineare, v_obs, zero3, atol, e_axis, dv_link_over_L
+        )
+        Lie_f_h = Jh_psi[0] * Jpsi_f[0] + Jh_psi[1] * Jpsi_f[1] + Jh_psi[2] * Jpsi_f[2]
+    else:
+        # Evaluate predictive stopping-horizon barrier, feature-space gradient, and active minimizer
+        h, Jh_psi, t_star, branch_id = h_jacobian_and_tau_numba(d, v_r, v_h, a_h, Tr, a_s, C, atol, tc)
 
-    # Drift Lie derivative: L_f h = sum_k (dh/dpsi_k) * (dpsi_k/dt)_drift
-    Lie_f_h = Jh_psi[0] * Jpsi_f[0] + Jh_psi[1] * Jpsi_f[1] + Jh_psi[2] * (Jpsi_f[2] + a_h) + Jh_psi[3] * Jpsi_f[3]
+        # Fast contraction of feature Jacobian with system drift f and input matrix g
+        Jpsi_f, Jpsi_g = jacobian_psi_times_fg_fast_numba(
+            translation_bt, obs_pos, vel_lineare, v_obs, obs_acc, atol, e_axis, dv_link_over_L
+        )
+
+        # Drift Lie derivative: L_f h = sum_k (dh/dpsi_k) * (dpsi_k/dt)_drift
+        Lie_f_h = Jh_psi[0] * Jpsi_f[0] + Jh_psi[1] * Jpsi_f[1] + Jh_psi[2] * (Jpsi_f[2] + a_h) + Jh_psi[3] * Jpsi_f[3]
 
     # Control Lie derivative: L_g h = sum_k (dh/dpsi_k) * (Jpsi_g)_k
     Lie_g_h = np.zeros(3, dtype=np.float64)
@@ -612,6 +632,8 @@ def compute_h_and_constraints_full_numba(
     e_axis: np.ndarray = np.zeros(3, dtype=np.float64),
     dv_link_over_L: np.ndarray = np.zeros(3, dtype=np.float64),
     uncertainty_mode_id: int = 0,
+    ssm_cbf_mode: int = 0,
+    ssm_human_max_speed: float = 1.6,
 ):
     """
     Assemble the linear inequality row and lower bound for the QP joint-acceleration optimization,
@@ -621,10 +643,14 @@ def compute_h_and_constraints_full_numba(
         0 ("dynamic"): state-dependent beta * sigma_eff(tau*) if sigma_psi nonzero, else scalar delta_H
         1 ("none"):    robust_margin = 0.0 (beta = 0 ablation)
         2 ("static"):  constant worst-case margin delta_H (applied as -gamma * (h - delta_H))
+    ssm_cbf_mode:
+        0: predictive CBF (proposed)
+        1: classical ISO 10218 SSM-CBF with monitored human closing velocity
+        2: classical ISO 10218 SSM-CBF with constant ssm_human_max_speed
     """
     h, Lie_f_h, Lie_g_h, d, vr, vh, h_chi, Jh_psi, t_star, branch_id, a_h = compute_h_lie_grad_tau_numba(
         translation_bt, obs_pos, vel_lineare, v_obs, Tr, a_s, C, obs_acc, atol, tc,
-        r_total, e_axis, dv_link_over_L
+        r_total, e_axis, dv_link_over_L, ssm_cbf_mode, ssm_human_max_speed
     )
 
     # Always compute robust_margin for telemetry (even when HAS_CBF=False)

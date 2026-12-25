@@ -10,6 +10,7 @@ from cbf_python.controllers.kernels.ssm_cbf_acc import (
     jacobian_psi_times_fg_fast_numba,
     compute_h_and_lie_numba,
     compute_h_lie_and_grad_numba,
+    compute_h_lie_grad_tau_numba,
     compute_h_and_constraints_numba,
     compute_h_and_constraints_full_numba,
     segment_to_segment_distance,
@@ -404,6 +405,74 @@ def test_constraint_uncertainty_ablation_modes():
     )
     assert b_off == 0.0
     assert_allclose(m_off, m_dyn, rtol=RTOL, atol=ATOL)
+
+
+def test_classical_ssm_cbf_modes():
+    """Verify analytical exactness of classical ISO 10218 SSM-CBF modes (monitored and fixed v_h)."""
+    Tr, a_s, C, atol, tc = 0.15, 2.5, 0.10, 1e-12, 0.002
+    v_h_fixed = 1.6
+
+    # Case 1: Robot approaching (v_r = -0.5), human approaching (v_h = +0.4) along x-axis
+    p_r = np.array([1.5, 0.0, 0.0])
+    p_h = np.array([0.0, 0.0, 0.0])  # u_rh = [+1, 0, 0], d = 1.5
+    v_r = np.array([-0.5, 0.0, 0.0])
+    v_h = np.array([0.4, 0.0, 0.0])
+    a_h_nonzero = np.array([3.5, 0.0, 0.0])  # must be ignored by classical SSM-CBF
+    a_h_zero = np.zeros(3)
+
+    h1, Lf1, Lg1, d1, vr1, vh1, _, Jh1, tau1, bid1, _ = compute_h_lie_grad_tau_numba(
+        p_r, p_h, v_r, v_h, Tr, a_s, C, a_h_nonzero, atol, tc,
+        ssm_cbf_mode=1, ssm_human_max_speed=v_h_fixed,
+    )
+    h1_z, Lf1_z, Lg1_z, *_ = compute_h_lie_grad_tau_numba(
+        p_r, p_h, v_r, v_h, Tr, a_s, C, a_h_zero, atol, tc,
+        ssm_cbf_mode=1, ssm_human_max_speed=v_h_fixed,
+    )
+    # Zero dependence on a_h
+    assert_allclose(h1, h1_z)
+    assert_allclose(Lf1, Lf1_z)
+    assert_allclose(Lg1, Lg1_z)
+
+    T_f = Tr + 0.5 / a_s
+    S_p_mon = 0.4 * T_f + 0.5 * Tr + (0.5 ** 2) / (2.0 * a_s) + C
+    assert_allclose(h1, 1.5 - S_p_mon, rtol=RTOL, atol=ATOL)
+    alpha1 = T_f + 0.4 / a_s
+    assert_allclose(Lg1, np.array([alpha1, 0.0, 0.0]), rtol=RTOL, atol=ATOL)
+    assert_allclose(Jh1[2], -T_f, rtol=RTOL, atol=ATOL)
+    assert Jh1[3] == 0.0
+    assert bid1 == 4
+
+    # Case 2: Human retreating (v_h = -0.3) -> mode 1 clamps v_h_app=0, beta_h=0; mode 2 uses 1.6
+    v_h_ret = np.array([-0.3, 0.0, 0.0])
+    h_m1, _, Lg_m1, _, _, _, _, Jh_m1, *_ = compute_h_lie_grad_tau_numba(
+        p_r, p_h, v_r, v_h_ret, Tr, a_s, C, a_h_nonzero, atol, tc,
+        ssm_cbf_mode=1, ssm_human_max_speed=v_h_fixed,
+    )
+    h_m2, _, Lg_m2, _, _, _, _, Jh_m2, *_ = compute_h_lie_grad_tau_numba(
+        p_r, p_h, v_r, v_h_ret, Tr, a_s, C, a_h_nonzero, atol, tc,
+        ssm_cbf_mode=2, ssm_human_max_speed=v_h_fixed,
+    )
+    S_p_zero = 0.5 * Tr + (0.5 ** 2) / (2.0 * a_s) + C
+    S_p_fix = v_h_fixed * T_f + 0.5 * Tr + (0.5 ** 2) / (2.0 * a_s) + C
+    assert_allclose(h_m1, 1.5 - S_p_zero, rtol=RTOL, atol=ATOL)
+    assert_allclose(h_m2, 1.5 - S_p_fix, rtol=RTOL, atol=ATOL)
+    assert Jh_m1[2] == 0.0
+    assert Jh_m2[2] == 0.0
+    assert_allclose(Lg_m1, np.array([T_f, 0.0, 0.0]), rtol=RTOL, atol=ATOL)
+    assert_allclose(Lg_m2, np.array([T_f + v_h_fixed / a_s, 0.0, 0.0]), rtol=RTOL, atol=ATOL)
+
+    # Case 3: Robot retreating (v_r = +0.5 >= 0) -> uniform relative degree 1 preserved
+    v_r_ret = np.array([0.5, 0.0, 0.0])
+    _, _, Lg_r1, *_ = compute_h_lie_grad_tau_numba(
+        p_r, p_h, v_r_ret, v_h_ret, Tr, a_s, C, a_h_nonzero, atol, tc,
+        ssm_cbf_mode=1, ssm_human_max_speed=v_h_fixed,
+    )
+    _, _, Lg_r2, *_ = compute_h_lie_grad_tau_numba(
+        p_r, p_h, v_r_ret, v_h_ret, Tr, a_s, C, a_h_nonzero, atol, tc,
+        ssm_cbf_mode=2, ssm_human_max_speed=v_h_fixed,
+    )
+    assert_allclose(np.linalg.norm(Lg_r1), tc, rtol=RTOL, atol=ATOL)   # v_r >= v_h_app -> tau* = dt
+    assert_allclose(np.linalg.norm(Lg_r2), Tr, rtol=RTOL, atol=ATOL)   # v_r < 1.6 -> tau* = Tr
 
 
 

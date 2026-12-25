@@ -708,3 +708,43 @@ def test_hri_config_and_logger_schemas():
     assert "max_tube_ratio" in EPISODE_CSV_HEADER
 
 
+def test_classical_ssm_cbf_controller_modes(model_wrapper):
+    """Verify BCFOptimalController runs in cbf_mode='ssm_cbf' and 'ssm_cbf_fixed' with static worst-case margin."""
+    from cbf_python.utils.config_loader import load_yaml, populate_controller_config
+
+    prog = load_yaml("hri_validation_program.yaml")
+    cfg_yaml = ControllerConfig()
+    populate_controller_config(cfg_yaml, prog["controller"])
+    assert cfg_yaml.cbf_mode == "predictive"
+
+    obs_pos = np.array([[0.8, 0.2, 0.6]])
+    obs_vel = np.array([[-0.2, 0.0, 0.0]])
+    obs_acc = np.array([[2.0, 0.0, 0.0]])
+
+    expected_static_margin = max(0.0, cfg_yaml.effective_ssm_margin - cfg_yaml.C_0)
+
+    for mode in ("ssm_cbf", "ssm_cbf_fixed"):
+        cfg = ControllerConfig(
+            Tc=0.002,
+            C_0=0.10,
+            use_capsules=True,
+            robot_capsule_radius=0.025,
+            human_capsule_radius=0.025,
+            cbf_mode=mode,
+        )
+        cfg.lambda_pos = 2000.0
+        cfg.lambda_vel = 1.0
+        cfg.lambda_scaling = 20.0
+        cfg.lambda_acc = 1e-10
+        cfg.gamma = 5.0
+        ctrl = BCFOptimalController(model_wrapper=model_wrapper, cfg=cfg, useCbf=True, keypoint_to_log=-1)
+        ctrl.reset_state(HOME)
+
+        out = ctrl.step(
+            obs_pos=obs_pos, obs_vel=obs_vel, obs_acc=obs_acc,
+            nominal_q=HOME, nominal_Dq=np.zeros(6), nominal_DDq=np.zeros(6),
+        )
+        assert out["q"].shape == (6,)
+        assert np.isclose(out["robust_margin"], expected_static_margin, atol=1e-9)
+
+

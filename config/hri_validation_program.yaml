@@ -73,6 +73,8 @@ controller:
   ssm_use_measured_velocity: false
   # cbf_uncertainty_mode: "dynamic" (Eq. 26-27), "none" (beta=0 ablation), or "static" (constant worst-case margin)
   cbf_uncertainty_mode: "dynamic"
+  # cbf_mode: "predictive" (proposed), "ssm_cbf" (ISO 10218 measured v_h CBF), or "ssm_cbf_fixed" (ISO fixed v_h CBF)
+  cbf_mode: "predictive"
 
   # --- Soft tube & joint limits ---
   use_soft_tube: false

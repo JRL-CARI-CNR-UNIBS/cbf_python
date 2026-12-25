@@ -50,12 +50,23 @@ class PoseReader:
                 name = name[:-4]
 
             if name.endswith("_x"):
-                return name[:-2], "x", suffix
-            if name.endswith("_y"):
-                return name[:-2], "y", suffix
-            if name.endswith("_z"):
-                return name[:-2], "z", suffix
-            return name, "", suffix
+                name, axis = name[:-2], "x"
+            elif name.endswith("_y"):
+                name, axis = name[:-2], "y"
+            elif name.endswith("_z"):
+                name, axis = name[:-2], "z"
+            else:
+                return name, "", suffix
+
+            if suffix is None:
+                if name.endswith("_vel"):
+                    suffix = "vel"
+                    name = name[:-4]
+                elif name.endswith("_acc"):
+                    suffix = "acc"
+                    name = name[:-4]
+
+            return name, axis, suffix
 
         buckets: Dict[Tuple[str, Optional[str]], Dict[str, np.ndarray]] = {}
         for col in df.columns:

@@ -241,7 +241,8 @@ def fill_acc_rows(A, c, row, nq, DDq_max):
     return row
 
 
-@njit(cache=True, fastmath=True)
+# fastmath=False is required so LLVM does not optimize np.isfinite(NaN) to True.
+@njit(cache=True, fastmath=False)
 def append_cbf_rows_loop_diag(
     A, c, row,
     frames_p, frames_vlin,  # (nF, 3), (nF, 3)
@@ -256,6 +257,8 @@ def append_cbf_rows_loop_diag(
     r_robot=0.0,
     r_human=0.0,
     uncertainty_mode_id=0,
+    ssm_cbf_mode=0,
+    ssm_human_max_speed=1.6,
 ):
     """
     Iterate over monitored robot kinematic frames or cylindrical capsules and obstacles to assemble CBFs.
@@ -328,7 +331,8 @@ def append_cbf_rows_loop_diag(
                 h, row_vec, bound, d, vr, vh, robust_margin, tau_star, branch_id, ah = compute_h_and_constraints_full_numba(
                     c1, c2, vlin_star, ov, Tr, a_s, C, oa, atol,
                     Jlin_star, dJlin_star, dq, gamma, HAS_CBF, delta_H, tc,
-                    sigma_psi, beta, r_total, e_axis, dv_link_over_L, uncertainty_mode_id
+                    sigma_psi, beta, r_total, e_axis, dv_link_over_L, uncertainty_mode_id,
+                    ssm_cbf_mode, ssm_human_max_speed
                 )
 
                 if keypoint_to_log >= 0:
@@ -393,7 +397,8 @@ def append_cbf_rows_loop_diag(
                 zero3 = np.zeros(3, dtype=np.float64)
                 h, row_vec, bound, d, vr, vh, robust_margin, tau_star, branch_id, ah = compute_h_and_constraints_full_numba(
                     p_bt, op, vlin, ov, Tr, a_s, C, oa, atol, Jlin, dJlin, dq, gamma, HAS_CBF, delta_H, tc,
-                    sigma_psi, beta, 0.0, zero3, zero3, uncertainty_mode_id
+                    sigma_psi, beta, 0.0, zero3, zero3, uncertainty_mode_id,
+                    ssm_cbf_mode, ssm_human_max_speed
                 )
 
                 # Logging keypoint selection
@@ -548,6 +553,8 @@ def assemble_qp_inplace_diag(
     r_robot=0.0,
     r_human=0.0,
     uncertainty_mode_id=0,
+    ssm_cbf_mode=0,
+    ssm_human_max_speed=1.6,
 ):
     """
     Zero out QP matrices, populate all constraints and objective components in-place,
@@ -582,6 +589,8 @@ def assemble_qp_inplace_diag(
             sigma_psi=sigma_psi, beta=beta,
             capsule_segments=capsule_segments, r_robot=r_robot, r_human=r_human,
             uncertainty_mode_id=uncertainty_mode_id,
+            ssm_cbf_mode=ssm_cbf_mode,
+            ssm_human_max_speed=ssm_human_max_speed,
         )
     else:
         hmin = 1e9

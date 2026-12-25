@@ -14,7 +14,7 @@ How it works
   (`String` JSON, TRANSIENT_LOCAL) to automatically start and stop recordings
   across consecutive experiment runs without restarting this node.
 - When `test_start=True` arrives, creates a timestamped directory under
-  `--output-dir` (`<exp>_<controller>_<mode>_<YYYYMMDD_HHMMSS>/`), saves
+  `--output-dir` (`experiment_<1|2a-d|3>_<method_name>_<YYYYMMDD_HHMMSS>/`), saves
   `run_metadata.yaml`, and opens 8 CSV files:
     1. `joint_states_<ts>.csv`: real `/joint_states` mapped by joint name,
        timestamped with `msg.header.stamp` and finite-difference acceleration.
@@ -36,7 +36,7 @@ experiments with `run_hri_validation.py` in **Terminal 2**:
     source /opt/ros/<ros_distro>/setup.bash
     source <path/to/venv>/bin/activate
 
-    python -m cbf_python.experiments.hri_logger_node --output-dir results/hri_validation_program
+    python -m cbf_python.experiments.hri_logger_node --output-dir results
 """
 
 from __future__ import annotations
@@ -69,6 +69,55 @@ from cbf_python.utils.hri_data_logger import (
 )
 from cbf_python.utils.simulation_helpers import UR10E_JOINTS
 from cbf_python.utils.waypoint_task_manager import EPISODE_CSV_HEADER
+
+
+EXPERIMENT_DIR_TAGS: Dict[str, str] = {
+    "exp1_blind_replay": "1",
+    "exp2a_disjoint": "2a",
+    "exp2b_crossing": "2b",
+    "exp2c_intrusion": "2c",
+    "exp2d_redirection": "2d",
+    "exp3_stratified_live": "3",
+}
+
+
+def format_run_dirname(meta: Dict[str, Any], ts_dir: str) -> str:
+    """Build run folder name: experiment_<1|2a-d|3>_<method_name>_<YYYYMMDD_HHMMSS>."""
+    raw_exp = str(meta.get("experiment", "")).strip().lower()
+    if raw_exp in EXPERIMENT_DIR_TAGS:
+        exp_tag = EXPERIMENT_DIR_TAGS[raw_exp]
+    elif raw_exp:
+        exp_tag = raw_exp[3:] if raw_exp.startswith("exp") else raw_exp
+        exp_tag = exp_tag.lstrip("_").replace("/", "_").replace(" ", "_") or "unknown"
+    else:
+        exp_tag = "unknown"
+
+    controller = str(meta.get("controller", "")).strip().lower()
+    cbf_mode = str(meta.get("cbf_mode", "")).strip().lower()
+    unc_mode = str(meta.get("cbf_uncertainty_mode", "dynamic")).strip().lower()
+    ssm_meas = bool(meta.get("ssm_use_measured_velocity", False))
+
+    if controller == "nominal":
+        method_name = "nominal"
+    elif controller == "ssm_meas_vel" or (controller == "ssm" and ssm_meas):
+        method_name = "ssm_meas_vel"
+    elif controller == "ssm":
+        method_name = "ssm_fixed"
+    elif controller == "ssm_cbf" or (controller == "optimal" and cbf_mode == "ssm_cbf"):
+        method_name = "ssm_cbf"
+    elif controller == "ssm_cbf_fixed" or (controller == "optimal" and cbf_mode == "ssm_cbf_fixed"):
+        method_name = "ssm_cbf_fixed"
+    elif controller == "optimal":
+        if unc_mode == "none":
+            method_name = "pred_cbf_no_unc"
+        elif unc_mode == "static":
+            method_name = "pred_cbf_static"
+        else:
+            method_name = "proposed"
+    else:
+        method_name = controller.replace("/", "_").replace(" ", "_") or "unknown"
+
+    return f"experiment_{exp_tag}_{method_name}_{ts_dir}"
 
 
 class HriLoggerNode(Node):
@@ -160,15 +209,9 @@ class HriLoggerNode(Node):
         ts_dir = datetime.now().strftime("%Y%m%d_%H%M%S")
         ts_file = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
 
-        # Build human-readable folder prefix from hri_run_metadata if available
+        # Build standardized folder name: experiment_<1|2a-d|3>_<method_name>_<YYYYMMDD_HHMMSS>
         meta = dict(self._pending_meta)
-        if "experiment" in meta:
-            mode_tag = "live" if meta.get("use_bridge", False) else "sim"
-            label = f"{meta['experiment']}_{meta.get('controller', 'ctrl')}_{mode_tag}"
-        else:
-            label = "run"
-
-        run_dir = self.output_dir / f"{label}_{ts_dir}"
+        run_dir = self.output_dir / format_run_dirname(meta, ts_dir)
         run_dir.mkdir(parents=True, exist_ok=True)
         self._run_dir = run_dir
 
@@ -380,8 +423,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Standalone ROS 2 logger node for Sharework HRI experiments.")
     parser.add_argument(
         "--output-dir",
-        default="results/hri_validation_program",
-        help="Root output directory for timestamped test folders.",
+        default="results",
+        help="Root output directory for timestamped experiment folders.",
     )
     parser.add_argument("--n-human-keypoints", type=int, default=20, help="Number of human 3D keypoints to log.")
     parser.add_argument(

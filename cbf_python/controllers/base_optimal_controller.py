@@ -51,6 +51,12 @@ _UNCERTAINTY_MODE_MAP: Dict[str, int] = {
     "static": 2,
 }
 
+_CBF_MODE_MAP: Dict[str, int] = {
+    "predictive": 0,
+    "ssm_cbf": 1,
+    "ssm_cbf_fixed": 2,
+}
+
 
 @dataclass
 class ControllerConfig:
@@ -110,6 +116,7 @@ class ControllerConfig:
     ssm_human_max_speed: float = 1.6          # Constant worst-case human speed for classical SSM [m/s]
     ssm_use_measured_velocity: bool = False   # Use projected measured human velocity in SSM baseline
     cbf_uncertainty_mode: str = "dynamic"     # "dynamic" (Eq. 26-27), "none" (beta=0), or "static" (worst-case fixed)
+    cbf_mode: str = "predictive"              # "predictive" (proposed), "ssm_cbf" (ISO meas vel), or "ssm_cbf_fixed" (ISO fixed v_h)
 
     @property
     def delta_H(self) -> float:
@@ -452,7 +459,15 @@ class BCFOptimalController:
             self.qp_scaling = 0.0
             self.Dtrajectory_time = 0.0
 
-        # Resolve CBF uncertainty ablation mode
+        # Resolve CBF formulation mode and uncertainty ablation mode
+        cbf_mode_str = str(cfg.cbf_mode).strip().lower()
+        if cbf_mode_str not in _CBF_MODE_MAP:
+            raise ValueError(
+                f"Unknown cbf_mode '{cfg.cbf_mode}'. "
+                f"Expected one of {tuple(_CBF_MODE_MAP.keys())}."
+            )
+        ssm_cbf_mode = _CBF_MODE_MAP[cbf_mode_str]
+
         mode_str = str(cfg.cbf_uncertainty_mode).strip().lower()
         if mode_str not in _UNCERTAINTY_MODE_MAP:
             raise ValueError(
@@ -463,7 +478,12 @@ class BCFOptimalController:
 
         # Assemble QP constraints and cost parts in-place
         margin_C0 = cfg.C_0 if getattr(cfg, "C_0", None) is not None else cfg.C
-        delta_H_arg = cfg.static_robust_margin if uncertainty_mode_id == 2 else getattr(cfg, "delta_H", 0.0)
+        if ssm_cbf_mode != 0:
+            # Classical SSM-CBF baseline always uses the constant worst-case static margin
+            uncertainty_mode_id = 2
+            delta_H_arg = max(0.0, cfg.effective_ssm_margin - margin_C0)
+        else:
+            delta_H_arg = cfg.static_robust_margin if uncertainty_mode_id == 2 else getattr(cfg, "delta_H", 0.0)
         sigma_psi = np.array([cfg.sigma_p, 0.0, cfg.sigma_v, cfg.sigma_a], dtype=np.float64)
         DDtraj_max_eff = 0.0 if self.check_delta else cfg.DDtrajectory_time_max
 
@@ -485,6 +505,8 @@ class BCFOptimalController:
             sigma_psi, cfg.beta,
             self.capsule_segments, cfg.robot_capsule_radius, cfg.human_capsule_radius,
             uncertainty_mode_id,
+            ssm_cbf_mode,
+            cfg.ssm_human_max_speed,
         )
 
         if row < self.n_constraints:

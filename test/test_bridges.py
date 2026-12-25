@@ -59,3 +59,57 @@ def test_multi_region_gesture_sequencer():
     assert sequencer.active_gesture is not None
 
     bridge.shutdown()
+
+
+def test_pose_reader_parses_blind_human_vel_acc_columns():
+    """Verify PoseReader parses blind_human_20261223_161954.csv as 18 keypoints with vel and acc."""
+    from pathlib import Path
+    from cbf_python.bridges.human_pose_reader import PoseReader
+
+    csv_path = Path(__file__).resolve().parents[1] / "cbf_python" / "skeleton_vectors" / "blind_human_20261223_161954.csv"
+    if not csv_path.exists():
+        pytest.skip(f"Dataset not found: {csv_path}")
+
+    pr = PoseReader(csv_path)
+    assert pr.n_keypoints == 18
+    assert pr._vel_world is not None
+    assert pr._acc_world is not None
+
+    pos, vel, acc = pr.getHumanPose(10.0)
+    assert pos.shape == (18, 3)
+    assert vel is not None and vel.shape == (18, 3)
+    assert acc is not None and acc.shape == (18, 3)
+
+
+def test_pose_reader_legacy_and_recorder_column_formats(tmp_path):
+    """Verify both <base>_<axis>_{vel,acc} and <base>_{vel,acc}_<axis> parse identically."""
+    import pinocchio as pin
+    from cbf_python.bridges.human_pose_reader import PoseReader
+
+    legacy_csv = tmp_path / "legacy.csv"
+    legacy_csv.write_text(
+        "time,keypoint00_x,keypoint00_y,keypoint00_z,"
+        "keypoint00_x_vel,keypoint00_y_vel,keypoint00_z_vel,"
+        "keypoint00_x_acc,keypoint00_y_acc,keypoint00_z_acc\n"
+        "0.0,1.0,2.0,3.0,0.1,0.2,0.3,1.1,1.2,1.3\n"
+        "1.0,2.0,3.0,4.0,0.4,0.5,0.6,1.4,1.5,1.6\n"
+    )
+    rec_csv = tmp_path / "recorder.csv"
+    rec_csv.write_text(
+        "time,is_world_frame,keypoint00_x,keypoint00_y,keypoint00_z,"
+        "keypoint00_vel_x,keypoint00_vel_y,keypoint00_vel_z,"
+        "keypoint00_acc_x,keypoint00_acc_y,keypoint00_acc_z\n"
+        "0.0,1,1.0,2.0,3.0,0.1,0.2,0.3,1.1,1.2,1.3\n"
+        "1.0,1,2.0,3.0,4.0,0.4,0.5,0.6,1.4,1.5,1.6\n"
+    )
+
+    pr_leg = PoseReader(legacy_csv, Tworld_to_cam=pin.SE3.Identity())
+    pr_rec = PoseReader(rec_csv, Tworld_to_cam=pin.SE3.Identity())
+
+    assert pr_leg.n_keypoints == 1
+    assert pr_rec.n_keypoints == 1
+    p1, v1, a1 = pr_leg.getHumanPose(0.25)
+    p2, v2, a2 = pr_rec.getHumanPose(0.25)
+    np.testing.assert_allclose(p1, p2)
+    np.testing.assert_allclose(v1, v2)
+    np.testing.assert_allclose(a1, a2)
