@@ -1,6 +1,6 @@
 # Sharework Cell — HRI Safety & Performance Validation Program
 
-This guide is a complete, step-by-step manual to prepare, verify, execute, and analyze the full Human–Robot Interaction (HRI) experimental campaign for **IEEE T-ASE** on the **Sharework Collaborative Cell** (ceiling-mounted UR10e + ZED 2 / RealSense skeleton tracking) using `BCFOptimalController`. It is written so someone unfamiliar with the codebase can run every experiment and generate all paper figures and LaTeX tables.
+This guide is a step-by-step manual to prepare, verify, execute, and analyze the full Human–Robot Interaction (HRI) experimental campaign on the **Sharework Cell** (ceiling-mounted UR10e + ZED 2 / RealSense skeleton tracking) using `BCFOptimalController`.
 
 ---
 
