@@ -25,9 +25,11 @@ How it works
    >= T_nom`, joint position error <= tol, velocity norm <= tol) or if a
    3.0 s stall / shared-goal yield timeout occurs.
 4. Detects human arrival automatically when strictly the left hand keypoint
-   (ZED BODY_18 LEFT_WRIST, index 7) remains within `human_arrival_radius_m`
-   of the cued station `P_h` for `human_arrival_dwell_s` seconds without
-   exceeding `human_arrival_max_jump_m` between updates.
+   (ZED BODY_18 LEFT_WRIST, index 7) remains within the axis-aligned box
+   (`human_arrival_tol_x_m`, `human_arrival_tol_y_m`, `human_arrival_tol_z_m`)
+   centered on the cued station `P_h` for `human_arrival_dwell_s` seconds
+   without exceeding `human_arrival_max_jump_m` between updates. Robot target
+   and shared-goal tolerances remain spherical.
 
 How to use it
 -------------
@@ -63,6 +65,44 @@ from cbf_python.trajectory.joint_interpolator import SegmentedJointTrap
 
 # Canonical ZED BODY_18 LEFT_WRIST index used for strict left-hand arrival detection.
 DEFAULT_LEFT_HAND_KEYPOINT_INDEX = 7
+
+# Default axis-aligned box half-extents [m] around each station for human arrival
+# detection (tight in X/Y, taller in Z to absorb height estimation variance).
+DEFAULT_HUMAN_ARRIVAL_TOL_XYZ_M = (0.08, 0.08, 0.25)
+
+
+def _validate_tol_xyz(tol_xyz: Any) -> np.ndarray:
+    arr = np.asarray(tol_xyz, dtype=float).reshape(-1)
+    if arr.size != 3 or not np.all(np.isfinite(arr)) or not np.all(arr > 0.0):
+        raise ValueError(
+            f"Human arrival box tolerances must be 3 finite positive values (x, y, z), got {tol_xyz!r}."
+        )
+    return arr.copy()
+
+
+def parse_human_arrival_tol_xyz(tm_cfg: Dict[str, Any]) -> np.ndarray:
+    """Resolve per-axis human arrival box half-extents [m] from task_manager config."""
+    if "human_arrival_tol_xyz_m" in tm_cfg:
+        base = _validate_tol_xyz(tm_cfg["human_arrival_tol_xyz_m"])
+    elif any(
+        k in tm_cfg
+        for k in ("human_arrival_tol_x_m", "human_arrival_tol_y_m", "human_arrival_tol_z_m")
+    ):
+        base = np.array(DEFAULT_HUMAN_ARRIVAL_TOL_XYZ_M, dtype=float)
+    elif "human_arrival_radius_m" in tm_cfg:
+        r = float(tm_cfg["human_arrival_radius_m"])
+        base = _validate_tol_xyz((r, r, r))
+    else:
+        base = np.array(DEFAULT_HUMAN_ARRIVAL_TOL_XYZ_M, dtype=float)
+
+    if "human_arrival_tol_x_m" in tm_cfg:
+        base[0] = float(tm_cfg["human_arrival_tol_x_m"])
+    if "human_arrival_tol_y_m" in tm_cfg:
+        base[1] = float(tm_cfg["human_arrival_tol_y_m"])
+    if "human_arrival_tol_z_m" in tm_cfg:
+        base[2] = float(tm_cfg["human_arrival_tol_z_m"])
+
+    return _validate_tol_xyz(base)
 
 # Canonical column order for per-episode summary CSVs written by hri_logger_node
 # or save_episodes_csv().
@@ -112,6 +152,24 @@ def load_stations(cfg_dict: Dict[str, Any]) -> Dict[str, Station]:
     return stations
 
 
+def _append_station_leg_waypoints(
+    planner: SegmentedJointTrap,
+    q_start: np.ndarray,
+    q_goal: np.ndarray,
+    stations: Dict[str, Station],
+    via_sweep_deg: float = 55.0,
+) -> None:
+    """Append [optional P3/P4 tucked center via-point, q_goal] to planner."""
+    q0 = np.asarray(q_start, dtype=np.float64)
+    q1 = np.asarray(q_goal, dtype=np.float64)
+    if "P3" in stations and "P4" in stations:
+        q_center = 0.5 * (stations["P3"].q_rad + stations["P4"].q_rad)
+        q1_min, q1_max = min(q0[0], q1[0]), max(q0[0], q1[0])
+        if abs(q1[0] - q0[0]) > np.deg2rad(via_sweep_deg) and (q1_min < q_center[0] < q1_max):
+            planner.addWayPoint(q_center)
+    planner.addWayPoint(q1)
+
+
 def plan_station_segment(
     q_start: np.ndarray,
     q_goal: np.ndarray,
@@ -131,16 +189,40 @@ def plan_station_segment(
 
     planner = SegmentedJointTrap(Dq_max=dq_max, DDq_max=ddq_max)
     planner.addWayPoint(q0)
-    if "P3" in stations and "P4" in stations:
-        q_center = 0.5 * (stations["P3"].q_rad + stations["P4"].q_rad)
-        q1_min, q1_max = min(q0[0], q1[0]), max(q0[0], q1[0])
-        if abs(q1[0] - q0[0]) > np.deg2rad(via_sweep_deg) and (q1_min < q_center[0] < q1_max):
-            planner.addWayPoint(q_center)
-    planner.addWayPoint(q1)
+    _append_station_leg_waypoints(planner, q0, q1, stations, via_sweep_deg=via_sweep_deg)
 
     t_nom = float(planner.computeTime())
     # Guard against zero-duration segments if start == goal
     return planner, max(t_nom, 1e-3)
+
+
+def plan_rolling_station_segments(
+    q_start: np.ndarray,
+    q_goal: np.ndarray,
+    q_next: np.ndarray,
+    dq_max: np.ndarray,
+    ddq_max: np.ndarray,
+    stations: Dict[str, Station],
+    via_sweep_deg: float = 55.0,
+) -> Tuple[SegmentedJointTrap, float, float]:
+    """Build a 2-leg rolling SegmentedJointTrap: (q_start -> q_goal -> q_next).
+
+    Returns (planner, t_leg1, t_total) so the runner can seamlessly transition
+    into Leg 2 at trajectory_time == t_leg1 without pausing at q_goal.
+    """
+    q0 = np.asarray(q_start, dtype=np.float64)
+    q1 = np.asarray(q_goal, dtype=np.float64)
+    q2 = np.asarray(q_next, dtype=np.float64)
+
+    planner = SegmentedJointTrap(Dq_max=dq_max, DDq_max=ddq_max)
+    planner.addWayPoint(q0)
+    _append_station_leg_waypoints(planner, q0, q1, stations, via_sweep_deg=via_sweep_deg)
+    n_leg1_segs = len(planner._wps) - 1
+    _append_station_leg_waypoints(planner, q1, q2, stations, via_sweep_deg=via_sweep_deg)
+
+    t_total = float(planner.computeTime())
+    t_leg1 = float(sum(seg["T_seg"] for seg in planner._segments[:n_leg1_segs]))
+    return planner, max(t_leg1, 1e-3), max(t_total, 1e-3)
 
 
 def extract_keypoint_positions(
@@ -177,7 +259,8 @@ class LeftHandStationTracker:
 
     Enforces:
       - Left-hand keypoint positions only (caller supplies filtered LEFT_WRIST points).
-      - Continuous dwell within `arrival_radius_m` for `arrival_dwell_s`.
+      - Axis-aligned 3D box containment (`arrival_tol_xyz_m`) centered on each station.
+      - Continuous dwell inside the box for `arrival_dwell_s`.
       - Single-step jump rejection (`max_jump_m`) to ignore ZED blurs and teleport spikes.
     """
 
@@ -185,7 +268,8 @@ class LeftHandStationTracker:
         self,
         stations: Dict[str, Station],
         *,
-        arrival_radius_m: float = 0.15,
+        arrival_tol_xyz_m: Optional[Any] = None,
+        arrival_radius_m: Optional[float] = None,
         arrival_dwell_s: float = 0.30,
         max_jump_m: float = 0.35,
     ) -> None:
@@ -194,7 +278,13 @@ class LeftHandStationTracker:
             (name, np.asarray(st.xyz, dtype=float))
             for name, st in sorted(self.stations.items())
         ]
-        self.arrival_radius_m = float(arrival_radius_m)
+        if arrival_tol_xyz_m is not None:
+            self.arrival_tol_xyz_m = _validate_tol_xyz(arrival_tol_xyz_m)
+        elif arrival_radius_m is not None:
+            r = float(arrival_radius_m)
+            self.arrival_tol_xyz_m = _validate_tol_xyz((r, r, r))
+        else:
+            self.arrival_tol_xyz_m = np.array(DEFAULT_HUMAN_ARRIVAL_TOL_XYZ_M, dtype=float)
         self.arrival_dwell_s = float(arrival_dwell_s)
         self.max_jump_m = float(max_jump_m)
 
@@ -235,18 +325,52 @@ class LeftHandStationTracker:
             self.reset()
             return None, None, math.inf, 0.0
 
-        nearest_station: Optional[str] = None
-        min_dist = math.inf
-        closest_hand_pt: Optional[np.ndarray] = None
+        euclid_station: Optional[str] = None
+        euclid_dist = math.inf
+        euclid_pt: Optional[np.ndarray] = None
 
+        hit_station: Optional[str] = None
+        hit_norm_d = math.inf
+        hit_dist = math.inf
+        hit_pt: Optional[np.ndarray] = None
+
+        tol = self.arrival_tol_xyz_m[None, :]
         for st_name, st_xyz in self._station_items:
+            deltas = np.abs(pts - st_xyz[None, :])
             dists = np.linalg.norm(pts - st_xyz[None, :], axis=1)
-            best_i = int(np.argmin(dists))
-            d_val = float(dists[best_i])
-            if d_val < min_dist:
-                min_dist = d_val
-                nearest_station = st_name
-                closest_hand_pt = pts[best_i]
+            best_e = int(np.argmin(dists))
+            d_val = float(dists[best_e])
+            if d_val < euclid_dist:
+                euclid_dist = d_val
+                euclid_station = st_name
+                euclid_pt = pts[best_e]
+
+            inside_mask = np.all(deltas <= tol, axis=1)
+            if np.any(inside_mask):
+                norm_d = np.max(deltas / tol, axis=1)
+                inside_idx = np.flatnonzero(inside_mask)
+                best_in_local = int(np.argmin(norm_d[inside_idx]))
+                best_in = int(inside_idx[best_in_local])
+                cand_norm = float(norm_d[best_in])
+                cand_dist = float(dists[best_in])
+                if (cand_norm < hit_norm_d) or (
+                    math.isclose(cand_norm, hit_norm_d) and cand_dist < hit_dist
+                ):
+                    hit_station = st_name
+                    hit_norm_d = cand_norm
+                    hit_dist = cand_dist
+                    hit_pt = pts[best_in]
+
+        if hit_station is not None:
+            nearest_station = hit_station
+            min_dist = hit_dist
+            closest_hand_pt = hit_pt
+            inside_box = True
+        else:
+            nearest_station = euclid_station
+            min_dist = euclid_dist
+            closest_hand_pt = euclid_pt
+            inside_box = False
 
         assert closest_hand_pt is not None
         jumped = False
@@ -256,7 +380,7 @@ class LeftHandStationTracker:
 
         self._last_hand_pos = closest_hand_pt.copy()
 
-        if nearest_station is not None and min_dist <= self.arrival_radius_m:
+        if inside_box and nearest_station is not None:
             if jumped or nearest_station != self._candidate_station:
                 self._candidate_station = nearest_station
                 self._dwell_s = 0.0
@@ -309,7 +433,7 @@ class WaypointTaskManager:
             tm_cfg.get("human_arrival_keypoint_index", DEFAULT_LEFT_HAND_KEYPOINT_INDEX)
         )
         self.human_arrival_max_jump_m = float(tm_cfg.get("human_arrival_max_jump_m", 0.35))
-        self.human_arr_rad = float(tm_cfg.get("human_arrival_radius_m", 0.15))
+        self.human_arr_tol_xyz: np.ndarray = parse_human_arrival_tol_xyz(tm_cfg)
         self.human_arr_dwell = float(tm_cfg.get("human_arrival_dwell_s", 0.30))
         self.human_retreat_x = float(tm_cfg.get("human_retreat_x_m", 0.60))
         self.human_retreat_dwell = float(tm_cfg.get("human_retreat_dwell_s", 0.30))
@@ -328,12 +452,14 @@ class WaypointTaskManager:
         # Current active targets and episode geometry label
         self.r_start: str = "HOME"
         self.r_goal: str = "P1"
+        self.r_next: str = "P2"
         self.h_goal: str = "P5"
         self.human_phase: str = "REACH"
         self.scenario_class: str = "disjoint"
 
         # Indices / state flags for deterministic Tier 1 experiments
         self._r_cycle_idx = 0
+        self._r_lookahead_idx = 0
         self._h_cycle_idx = 0
         self._redir_triggered = False
 
@@ -344,9 +470,12 @@ class WaypointTaskManager:
         self._stall_timer_s = 0.0
         self._last_hand_pos: Optional[np.ndarray] = None
 
-        # Active single-segment joint trajectory and its nominal duration
+        # Active 2-leg rolling joint trajectory (current -> r_goal -> r_next)
         self.planner: Optional[SegmentedJointTrap] = None
         self.T_nom: float = 1.0
+        self.T_total: float = 1.0
+        self.last_switch_was_continuous: bool = False
+        self.last_switch_time_shift: float = 0.0
 
         # Per-episode KPI accumulators
         self.episode_id = 0
@@ -371,6 +500,63 @@ class WaypointTaskManager:
             ddq_max=self.ddq_max,
             stations=self.stations,
         )
+
+    def plan_rolling_segment(
+        self,
+        q_start: np.ndarray,
+        q_goal: np.ndarray,
+        q_next: np.ndarray,
+    ) -> Tuple[SegmentedJointTrap, float, float]:
+        """Build a 2-leg rolling SegmentedJointTrap (q_start -> q_goal -> q_next)."""
+        return plan_rolling_station_segments(
+            q_start=q_start,
+            q_goal=q_goal,
+            q_next=q_next,
+            dq_max=self.dq_max,
+            ddq_max=self.ddq_max,
+            stations=self.stations,
+        )
+
+    def _select_next_robot_station(self, from_station: str) -> str:
+        """Choose the lookahead station to follow `from_station`."""
+        if self.experiment_name in ("exp2a_disjoint", "exp2b_crossing", "exp2c_intrusion", "exp2d_redirection"):
+            default_cyc = ["P1", "P6"] if self.experiment_name == "exp2d_redirection" else ["P1", "P2"]
+            r_cyc = list(self.exp_cfg.get("robot_cycle", default_cyc))
+            self._r_lookahead_idx = (self._r_lookahead_idx + 1) % len(r_cyc)
+            return r_cyc[self._r_lookahead_idx]
+
+        # Stratified experiments (exp1, exp3): sample class and pick next station != from_station
+        classes = ["disjoint", "crossing", "opposing", "shared"]
+        probs = np.array([float(self.weights.get(c, 0.25)) for c in classes], dtype=float)
+        probs = probs / probs.sum()
+        desired = str(self.rng.choice(classes, p=probs))
+
+        left_pts = [n for n in self.station_names if self.stations[n].zone == "left"]
+        right_pts = [n for n in self.station_names if self.stations[n].zone == "right"]
+        others = [n for n in self.station_names if n != from_station] or self.station_names
+
+        if desired == "shared" and self.h_goal != from_station:
+            return self.h_goal
+
+        if desired == "disjoint":
+            h_zone = self.stations[self.h_goal].zone
+            pool = right_pts if h_zone == "left" else (left_pts if h_zone == "right" else others)
+            choices = [n for n in pool if n != from_station] or others
+            return str(self.rng.choice(choices))
+
+        if desired == "crossing":
+            from_zone = self.stations[from_station].zone
+            if from_zone == "left":
+                pool = right_pts
+            elif from_zone == "right":
+                pool = left_pts
+            else:
+                pool = left_pts + right_pts
+            choices = [n for n in pool if n != from_station] or others
+            return str(self.rng.choice(choices))
+
+        opposing_choices = [n for n in others if n != self.h_goal] or others
+        return str(self.rng.choice(opposing_choices))
 
     def initialize_first_segment(self, q_current: np.ndarray) -> Tuple[SegmentedJointTrap, float, str]:
         """Select initial (P_r, P_h) targets and plan the first segment from q_current."""
@@ -397,11 +583,19 @@ class WaypointTaskManager:
             self.r_start = "HOME"
             self.scenario_class = self._classify_pair(self.r_start, self.r_goal, self.h_goal)
 
+        self._r_lookahead_idx = 0
+        self.r_next = self._select_next_robot_station(self.r_goal)
         self.human_phase = "REACH"
         self._human_dwell_s = 0.0
         self._retreat_dwell_s = 0.0
         self._last_hand_pos = None
-        self.planner, self.T_nom = self.plan_segment(q_current, self.stations[self.r_goal].q_rad)
+        self.planner, self.T_nom, self.T_total = self.plan_rolling_segment(
+            q_current,
+            self.stations[self.r_goal].q_rad,
+            self.stations[self.r_next].q_rad,
+        )
+        self.last_switch_was_continuous = False
+        self.last_switch_time_shift = 0.0
         self._reset_episode_accumulators()
         cue_msg = self.format_human_cue()
         return self.planner, self.T_nom, cue_msg
@@ -505,27 +699,29 @@ class WaypointTaskManager:
             self.h_goal = str(self.rng.choice(choices or self.station_names))
         self.scenario_class = self._classify_pair(self.r_start, self.r_goal, self.h_goal)
 
-    def _advance_robot_target(self, q_curr: np.ndarray) -> None:
-        """Select the robot's next station and build a new single-segment trajectory."""
-        if self.experiment_name in ("exp2a_disjoint", "exp2b_crossing", "exp2c_intrusion"):
-            r_cyc = list(self.exp_cfg.get("robot_cycle", ["P1", "P2"]))
-            self._r_cycle_idx = (self._r_cycle_idx + 1) % len(r_cyc)
-            self.r_start = self.r_goal
-            self.r_goal = r_cyc[self._r_cycle_idx]
-            self.scenario_class = self._classify_pair(self.r_start, self.r_goal, self.h_goal)
-        elif self.experiment_name == "exp2d_redirection":
+    def _advance_robot_target(self, q_curr: np.ndarray, *, continuous: bool = True) -> None:
+        """Promote lookahead station (r_goal <- r_next), draw new r_next, and rebuild rolling 2-leg plan."""
+        self.r_start = self.r_goal
+        self.r_goal = self.r_next
+        self.r_next = self._select_next_robot_station(self.r_goal)
+
+        if self.experiment_name == "exp2d_redirection":
             r_cyc = list(self.exp_cfg.get("robot_cycle", ["P1", "P6"]))
-            self._r_cycle_idx = (self._r_cycle_idx + 1) % len(r_cyc)
-            self.r_start = self.r_goal
-            self.r_goal = r_cyc[self._r_cycle_idx]
             # Rearm mid-sweep redirection whenever robot starts a fresh sweep toward P1
             if self.r_goal == r_cyc[0]:
                 self._redir_triggered = False
             self.scenario_class = "crossing"
         else:
-            self._draw_stratified_pair(update_robot=True, update_human=False)
+            self.scenario_class = self._classify_pair(self.r_start, self.r_goal, self.h_goal)
 
-        self.planner, self.T_nom = self.plan_segment(q_curr, self.stations[self.r_goal].q_rad)
+        # Continuous rebase preserves exact (nominal_q, nominal_Dq, nominal_DDq) continuity across T_leg1;
+        # stall recovery replans from the robot's actual joint state q_curr.
+        q_leg1_start = self.stations[self.r_start].q_rad if continuous else q_curr
+        self.planner, self.T_nom, self.T_total = self.plan_rolling_segment(
+            q_leg1_start,
+            self.stations[self.r_goal].q_rad,
+            self.stations[self.r_next].q_rad,
+        )
 
     def _advance_human_target(self) -> str:
         """Select the human's next station and format the terminal cue string."""
@@ -663,15 +859,22 @@ class WaypointTaskManager:
             human_at_goal = False
             jumped = False
             if hand_pts.shape[0] > 0:
-                dists = np.linalg.norm(hand_pts - h_xyz[None, :], axis=1)
-                best_i = int(np.argmin(dists))
-                closest_hand = hand_pts[best_i]
+                deltas = np.abs(hand_pts - h_xyz[None, :])
+                inside_mask = np.all(deltas <= self.human_arr_tol_xyz[None, :], axis=1)
+                if np.any(inside_mask):
+                    norm_d = np.max(deltas / self.human_arr_tol_xyz[None, :], axis=1)
+                    inside_idx = np.flatnonzero(inside_mask)
+                    best_i = int(inside_idx[int(np.argmin(norm_d[inside_idx]))])
+                    closest_hand = hand_pts[best_i]
+                    human_at_goal = True
+                else:
+                    dists = np.linalg.norm(hand_pts - h_xyz[None, :], axis=1)
+                    best_i = int(np.argmin(dists))
+                    closest_hand = hand_pts[best_i]
                 if self._last_hand_pos is not None and self.human_arrival_max_jump_m > 0.0:
                     if float(np.linalg.norm(closest_hand - self._last_hand_pos)) > self.human_arrival_max_jump_m:
                         jumped = True
                 self._last_hand_pos = closest_hand.copy()
-                if float(dists[best_i]) <= self.human_arr_rad:
-                    human_at_goal = True
             else:
                 self._last_hand_pos = None
 
@@ -722,22 +925,17 @@ class WaypointTaskManager:
             else:
                 self._retreat_dwell_s = 0.0
 
-        # 3. Robot completion check (requires trajectory finished AND joints settled)
-        q_goal = self.stations[self.r_goal].q_rad
-        pos_err = float(np.linalg.norm(q - q_goal))
-        vel_norm = float(np.linalg.norm(dq))
-        settled = (
-            trajectory_time >= self.T_nom
-            and pos_err <= self.robot_pos_tol
-            and vel_norm <= self.robot_vel_tol
-        )
-
+        # 3. Robot completion check via rolling trajectory progress (no resting settle gate)
         outcome: Optional[str] = None
-        if settled:
+        continuous_switch = False
+        consumed_t = 0.0
+        if trajectory_time >= self.T_nom:
             outcome = "COMPLETED"
+            continuous_switch = True
+            consumed_t = self.T_nom
         else:
             # Track prolonged scaling near zero as either SHARED_GOAL_YIELD or DEADLOCK
-            if scaling <= self.stall_scale_thresh and pos_err > self.robot_pos_tol:
+            if scaling <= self.stall_scale_thresh:
                 self._stall_timer_s += dt
             else:
                 self._stall_timer_s = 0.0
@@ -754,7 +952,9 @@ class WaypointTaskManager:
 
         if outcome is not None:
             completed_row = self._finalize_episode(outcome)
-            self._advance_robot_target(q)
+            self.last_switch_was_continuous = continuous_switch
+            self.last_switch_time_shift = consumed_t
+            self._advance_robot_target(q, continuous=continuous_switch)
             self._reset_episode_accumulators()
             self.last_events.append({
                 "event_type": "ROBOT_SWITCH",

@@ -78,6 +78,31 @@ REQUIRED_PARAM_COLS = (
 # Small helper functions: reading names, columns, and cleaning bad trials
 # ==============================================================================
 
+def _ensure_canonical_param_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Backfill canonical ``params_*`` columns from ``user_attrs_*`` for ``tau_exact`` studies.
+
+    Optuna studies parameterized by ``(tau_exact, acc_ratio)`` store those sampled
+    knobs in ``params_*`` and persist the analytically derived QP weights in
+    ``user_attrs_lambda_{pos,vel,acc}``. Backfilling keeps all downstream code
+    compatible with both legacy and ``tau_exact``-parameterized databases.
+    """
+    out = df.copy()
+    for param_col, attr_col in (
+        ("params_lambda_pos", "user_attrs_lambda_pos"),
+        ("params_lambda_vel", "user_attrs_lambda_vel"),
+        ("params_lambda_acc", "user_attrs_lambda_acc"),
+        ("params_gamma", "user_attrs_gamma"),
+    ):
+        if attr_col not in out.columns:
+            continue
+        attr_vals = out[attr_col].astype(float)
+        if param_col not in out.columns:
+            out[param_col] = attr_vals
+        elif out[param_col].isna().any():
+            out[param_col] = out[param_col].astype(float).fillna(attr_vals)
+    return out
+
+
 def _get_lambda_scaling_series(df: pd.DataFrame) -> pd.Series:
     """Get `lambda_scaling` for every row, working with both old and new databases.
 
@@ -163,6 +188,8 @@ def _filter_valid_trials(
     "terrible" placeholder numbers (-10.0 for performance/safety, 10000 for jerk).
     If we kept them, they would distort averages and percentiles for the whole cell.
     """
+    df = _ensure_canonical_param_columns(df)
+
     # Keep only rows that did NOT receive the failure placeholder values.
     valid_mask = df["values_performance"] > -9.9
     if is_safety_index:
@@ -342,6 +369,7 @@ def compute_gauge_invariant_coords(df: pd.DataFrame) -> np.ndarray:
     puts every factor-of-10 change on the same step size (1.0), which both the
     neighbor-smoothing step and the GPR handle much better.
     """
+    df = _ensure_canonical_param_columns(df)
     log_scale = np.log10(_get_lambda_scaling_series(df).to_numpy(dtype=np.float64))
     log_pos = np.log10(df["params_lambda_pos"].to_numpy(dtype=np.float64)) - log_scale
     log_vel = np.log10(df["params_lambda_vel"].to_numpy(dtype=np.float64)) - log_scale
@@ -1041,12 +1069,12 @@ def _build_dataset_row(
         _get_first_valid(best, "user_attrs_unfeasible_count", "values_unfeasible_count", default=0.0)
     )
 
-    # Raw controller weights (using fallback lookup for fixed `lambda_scaling`).
-    l_pos = float(best["params_lambda_pos"])
-    l_vel = float(best["params_lambda_vel"])
-    l_acc = float(best["params_lambda_acc"])
+    # Raw controller weights (using fallback lookup for fixed `lambda_scaling` and `tau_exact` studies).
+    l_pos = _get_first_valid(best, "params_lambda_pos", "user_attrs_lambda_pos")
+    l_vel = _get_first_valid(best, "params_lambda_vel", "user_attrs_lambda_vel")
+    l_acc = _get_first_valid(best, "params_lambda_acc", "user_attrs_lambda_acc")
     l_scale = _get_first_valid(best, "params_lambda_scaling", "user_attrs_lambda_scaling", default=1.0)
-    gamma = float(best["params_gamma"])
+    gamma = _get_first_valid(best, "params_gamma", "user_attrs_gamma")
 
     row_data: Dict[str, Any] = {
         "study_name": s_name,
@@ -1067,11 +1095,17 @@ def _build_dataset_row(
         "metric_unfeasible_count": unfeas_val,
     }
 
-    # Include extra safety/recovery diagnostics if the study recorded them.
+    # Include extra safety/recovery/settling diagnostics if the study recorded them.
     if "user_attrs_safety_penetration_m" in best and pd.notna(best["user_attrs_safety_penetration_m"]):
         row_data["metric_safety_penetration_m"] = float(best["user_attrs_safety_penetration_m"])
     if "user_attrs_recovering_count" in best and pd.notna(best["user_attrs_recovering_count"]):
         row_data["metric_recovering_count"] = int(best["user_attrs_recovering_count"])
+    if "user_attrs_tau_exact_s" in best and pd.notna(best["user_attrs_tau_exact_s"]):
+        row_data["tau_exact_s"] = float(best["user_attrs_tau_exact_s"])
+    if "user_attrs_is_oscillatory" in best and pd.notna(best["user_attrs_is_oscillatory"]):
+        row_data["is_oscillatory"] = bool(best["user_attrs_is_oscillatory"])
+    if "user_attrs_damping_zeta" in best and pd.notna(best["user_attrs_damping_zeta"]):
+        row_data["damping_zeta"] = float(best["user_attrs_damping_zeta"])
 
     # Also save log10 weights AND the scale-free log ratios that the GPR trains on.
     if log_transform:

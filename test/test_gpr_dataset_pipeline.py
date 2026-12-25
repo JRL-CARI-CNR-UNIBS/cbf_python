@@ -112,14 +112,22 @@ def test_end_to_end_gpr_optimization_and_dataset_builder(tmp_path: Path):
 
     run_optimization_gpr.main(argv=["--config", str(opt_yaml), "--sqlite"])
 
-    # Verify lambda_scaling is fixed via episode.lambda_scaling (not sampled as an Optuna param)
+    # Verify lambda_scaling is fixed via episode.lambda_scaling and tau_exact+acc_ratio parameterization is used
     import optuna
     smoke_study = optuna.load_study(
         study_name="gpr_slice_smoke_h_p0.060_vrel_m0.50",
         storage=f"sqlite:///{db_path}",
     )
-    assert "lambda_scaling" not in smoke_study.trials[0].params
-    assert smoke_study.trials[0].user_attrs["lambda_scaling"] == pytest.approx(1.0)
+    t0 = smoke_study.trials[0]
+    assert "lambda_scaling" not in t0.params
+    assert "lambda_pos" not in t0.params
+    assert "lambda_acc" not in t0.params
+    assert "tau_exact" in t0.params
+    assert "acc_ratio" in t0.params
+    assert t0.user_attrs["lambda_scaling"] == pytest.approx(1.0)
+    assert t0.user_attrs["is_oscillatory"] is False
+    assert t0.user_attrs["damping_zeta"] == pytest.approx(1.0)
+    assert t0.user_attrs["tau_exact_s"] == pytest.approx(t0.params["tau_exact"], rel=1e-6)
 
     base_builder = load_yaml("dataset_builder.yaml")
     base_builder["database"] = {
@@ -198,6 +206,8 @@ def test_end_to_end_gpr_optimization_and_dataset_builder(tmp_path: Path):
         assert col in df_coh.columns
     assert np.allclose(df_coh["lambda_scaling"].to_numpy(), 1.0)
     assert np.allclose(df_coh["log_ratio_pos"].to_numpy(), df_coh["log_lambda_pos"].to_numpy())
+    assert "tau_exact_s" in df_coh.columns
+    assert df_coh["tau_exact_s"].notna().all()
 
 
 def test_fixed_and_legacy_lambda_scaling_compatibility():
@@ -448,3 +458,88 @@ def test_select_lexicographic_trial_legacy_tv_cart_and_outlier_filtering():
     lex_cfg_smooth = {**lex_cfg, "hard_switching": False}
     best_smooth = build_gpr_dataset.select_lexicographic_trial(df_legacy, h_target=0.35, lex_cfg=lex_cfg_smooth)
     assert best_smooth["values_performance"] > -9.9
+
+
+def test_resolve_tau_exact_range_regimes():
+    """Verify regime-aware tau_exact bounds and fallback to global tau_exact bounds."""
+    ranges = load_yaml("optimization_gpr.yaml")["ranges"]
+    assert run_optimization_gpr._resolve_tau_exact_range(0.15, -0.5, ranges) == pytest.approx((0.1, 1.5))
+    assert run_optimization_gpr._resolve_tau_exact_range(-0.04, 0.4, ranges) == pytest.approx((0.1, 1.5))
+    assert run_optimization_gpr._resolve_tau_exact_range(0.03, -0.5, ranges) == pytest.approx((0.1, 4.0))
+    assert run_optimization_gpr._resolve_tau_exact_range(-0.04, -1.1, ranges) == pytest.approx((0.1, 4.0))
+    assert run_optimization_gpr._resolve_tau_exact_range(0.06, -0.5, ranges) == pytest.approx((0.1, 3.0))
+
+    global_only = {"tau_exact": [0.2, 2.5]}
+    assert run_optimization_gpr._resolve_tau_exact_range(0.15, -0.5, global_only) == pytest.approx((0.2, 2.5))
+    assert run_optimization_gpr._resolve_tau_exact_range(0.03, -0.5, global_only) == pytest.approx((0.2, 2.5))
+    assert run_optimization_gpr._resolve_tau_exact_range(0.06, -0.5, global_only) == pytest.approx((0.2, 2.5))
+
+
+def test_tau_exact_user_attrs_dataset_compatibility():
+    """Verify build_gpr_dataset handles tau_exact studies identically to legacy studies."""
+    coh_cfg = {
+        "infeas_tol_abs": 2,
+        "infeas_tol_rel": 0.05,
+        "use_pareto_front": False,
+        "safety_floor": None,
+        "max_normalized_jerk": 10.0,
+        "pool_epsilon": 1.0,
+        "min_pool_size": 1,
+    }
+    df_legacy = pd.DataFrame(
+        {
+            "values_performance": [0.80, 0.90],
+            "values_safety_index_min": [0.10, 0.12],
+            "values_normalized_jerk": [1.0, 1.1],
+            "user_attrs_unfeasible_count": [0, 0],
+            "params_lambda_pos": [150.0, 300.0],
+            "params_lambda_vel": [0.5, 1.0],
+            "params_lambda_acc": [1e-7, 5e-7],
+            "params_gamma": [2.0, 4.0],
+            "user_attrs_lambda_scaling": [1.0, 1.0],
+        }
+    )
+    df_tau = pd.DataFrame(
+        {
+            "values_performance": [0.80, 0.90],
+            "values_safety_index_min": [0.10, 0.12],
+            "values_normalized_jerk": [1.0, 1.1],
+            "user_attrs_unfeasible_count": [0, 0],
+            "params_tau_exact": [0.8, 0.5],
+            "params_acc_ratio": [0.01, 0.05],
+            "params_lambda_vel": [0.5, 1.0],
+            "params_gamma": [2.0, 4.0],
+            "user_attrs_lambda_pos": [150.0, 300.0],
+            "user_attrs_lambda_acc": [1e-7, 5e-7],
+            "user_attrs_lambda_scaling": [1.0, 1.0],
+            "user_attrs_tau_exact_s": [0.8, 0.5],
+            "user_attrs_is_oscillatory": [False, False],
+            "user_attrs_damping_zeta": [1.0, 1.0],
+        }
+    )
+
+    pool_legacy = build_gpr_dataset.build_cell_candidate_pool(
+        df_legacy, h_target=0.1, v_rel_target=-0.3, coh_cfg=coh_cfg
+    )
+    pool_tau = build_gpr_dataset.build_cell_candidate_pool(
+        df_tau, h_target=0.1, v_rel_target=-0.3, coh_cfg=coh_cfg
+    )
+    assert np.allclose(pool_tau["Z"], pool_legacy["Z"])
+
+    lex_cfg = load_yaml("dataset_builder.yaml")["lexicographic"]
+    for hard_flag in (True, False):
+        cfg = {**lex_cfg, "hard_switching": hard_flag}
+        best_leg = build_gpr_dataset.select_lexicographic_trial(df_legacy, h_target=0.1, lex_cfg=cfg)
+        best_tau = build_gpr_dataset.select_lexicographic_trial(df_tau, h_target=0.1, lex_cfg=cfg)
+        row_leg = build_gpr_dataset._build_dataset_row("s_leg", 0.1, -0.3, best_leg, log_transform=True)
+        row_tau = build_gpr_dataset._build_dataset_row("s_tau", 0.1, -0.3, best_tau, log_transform=True)
+        for key in ("lambda_pos", "lambda_vel", "lambda_acc", "gamma", "log_ratio_pos", "log_ratio_vel", "log_ratio_acc"):
+            assert row_tau[key] == pytest.approx(row_leg[key])
+
+    # Standalone raw Series without params_lambda_pos / params_lambda_acc
+    row_raw = build_gpr_dataset._build_dataset_row("s_raw", 0.1, -0.3, df_tau.iloc[0], log_transform=True)
+    assert row_raw["lambda_pos"] == pytest.approx(150.0)
+    assert row_raw["lambda_acc"] == pytest.approx(1e-7)
+    assert row_raw["tau_exact_s"] == pytest.approx(0.8)
+    assert row_raw["is_oscillatory"] is False
+    assert row_raw["damping_zeta"] == pytest.approx(1.0)

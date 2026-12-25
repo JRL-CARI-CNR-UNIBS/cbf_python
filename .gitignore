@@ -223,6 +223,7 @@ __marimo__/
 *.lprof
 
 # Simulation results & Large motion capture datasets
+resullts/
 results/
 skeleton_vectors
 skeleton_vectors/

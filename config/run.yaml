@@ -12,7 +12,7 @@
 common:
   flags:
     show_data: true
-    use_bridge: false
+    use_bridge: true
     log_data: false
     save_data: false
     duration: 30.0
@@ -60,10 +60,10 @@ cbf_optimal:
     v_cfg: "article"
     # Parameter Loading from Optimization CSV:
     load_from_csv: true
-    params_filename: "params_csv/best_10_trials_v2.csv"
+    params_filename: "params_csv/best_trials_capsule_no_tube.csv"
     # Identify which parameter set to run:
     # Option A (Recommended): By rank (1 = top utility trial, 2 = 2nd best, ..., 10 = 10th best)
-    rank: 1
+    rank: 9
     # Option B: By exact Optuna trial number (e.g. 2528, 4001, 2204, etc.)
     # trial_number: 2528
 

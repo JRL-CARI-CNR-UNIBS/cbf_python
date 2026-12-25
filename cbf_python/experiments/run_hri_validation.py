@@ -284,7 +284,13 @@ def main() -> None:
             bridge.shutdown()
             sys.exit(1)
         q_start = bridge.getPositions()
-        bridge.switch_to_forward_position_controller_service()
+        try:
+            bridge.switch_to_forward_position_controller_service()
+        except Exception:
+            bridge.shutdown()
+            if rclpy.ok():
+                rclpy.shutdown()
+            raise
     else:
         # Offline simulation: replay recorded human skeleton CSV via FakeCommandBridge
         fake_cfg = bridge_config.get("fake_bridge", {})
@@ -363,12 +369,13 @@ def main() -> None:
         viz.initViewer(open=True)
         viz.loadViewerModel()
         viz_daemon = VisualizationDaemon(viz=viz, refresh_hz=60.0)
-        viz_daemon.publish_stations(stations)
+        viz_daemon.publish_stations(stations, target_box_half_extents=task_mgr.human_arr_tol_xyz)
 
     op_display = OperatorCueDisplay(
         station_names=sorted(stations.keys()),
         enabled=(not args.no_operator_display),
         fullscreen=(not args.windowed_display),
+        initial_cue="NONE",
     )
 
     # --- 6. Move Robot Safely to HOME and Initialize First Segment ---
@@ -587,18 +594,24 @@ def main() -> None:
 
             if human_cue:
                 print(human_cue)
-                op_display.set_cue(task_mgr.current_display_cue())
+            op_display.set_cue(task_mgr.current_display_cue())
 
             if switched:
                 pub.publish_episode(ep_row)
                 planner = task_mgr.planner
-                # Bumpless transition at rest: reset segment clock (nom_dq(0)==0 so Dtrajectory_time=1.0 is smooth)
-                ctrl.trajectory_time = 0.0
-                ctrl.Dtrajectory_time = 1.0
-                ctrl.DDtrajectory_time = 0.0
+                if task_mgr.last_switch_was_continuous:
+                    # Seamless rolling rebase: preserve exact fractional progress & active scaling
+                    ctrl.trajectory_time = max(0.0, ctrl.trajectory_time - task_mgr.last_switch_time_shift)
+                else:
+                    # Replanned from actual robot q after SHARED_GOAL_YIELD / DEADLOCK at rest
+                    ctrl.trajectory_time = 0.0
+                    ctrl.Dtrajectory_time = 1.0
+                    ctrl.DDtrajectory_time = 0.0
+                    ctrl.check_delta = False
+                    ctrl.delta_q_max = np.copy(cfg.delta_q_max)
                 print(
                     f"[Episode {ep_row['episode_id']:02d} | {ep_row['outcome']}] "
-                    f"{ep_row['P_r_start']}->{ep_row['P_r_goal']} (H={ep_row['P_h_goal']}, {ep_row['scenario_class']}) | "
+                    f"{ep_row['P_r_start']}->{ep_row['P_r_goal']} (next={task_mgr.r_next}, H={ep_row['P_h_goal']}, {ep_row['scenario_class']}) | "
                     f"ratio={ep_row['time_ratio']:.2f} | h_min={ep_row['h_min_m']:+.3f}m | max_eps={ep_row['max_eps_rad']:.4f}"
                 )
 
@@ -606,7 +619,7 @@ def main() -> None:
             if viz_daemon:
                 hud = (
                     f"Exp: {args.exp} ({args.controller})\n"
-                    f"H target: {task_mgr.h_goal} | R: {task_mgr.r_start}->{task_mgr.r_goal}\n"
+                    f"H target: {task_mgr.h_goal} | R: {task_mgr.r_start}->{task_mgr.r_goal} (next: {task_mgr.r_next})\n"
                     f"h_min: {h_true:+.3f} m | scale: {out['Dtrajectory_time']:.2f}"
                 )
                 viz_daemon.push_state(

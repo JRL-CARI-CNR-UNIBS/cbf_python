@@ -29,7 +29,7 @@ It is organized into three experiments:
 | [cbf_python/experiments/hri_logger_node.py](cbf_python/experiments/hri_logger_node.py) | Standalone ROS 2 logger node subscribing to `/joint_states` and controller telemetry topics to write all CSV files. |
 | [cbf_python/experiments/verify_hri_preflight.py](cbf_python/experiments/verify_hri_preflight.py) | Pre-flight joint-limit, Pinocchio 3D collision check (42 trajectories), and optional read-only ROS 2 topic check. |
 | [cbf_python/experiments/test_station_detection.py](cbf_python/experiments/test_station_detection.py) | Read-only fullscreen station-detection test (no robot motion, no recording; strictly left-hand keypoint `index 7` with dwell + jump filtering). |
-| [cbf_python/experiments/record_blind_human.py](cbf_python/experiments/record_blind_human.py) | Records a non-yielding 6-station human skeleton CSV while the UR10e is parked/off. |
+| [cbf_python/experiments/record_blind_human.py](cbf_python/experiments/record_blind_human.py) | Records a non-yielding 6-station human skeleton CSV while the UR10e is parked/off, with fullscreen `P1`–`P6` ↔ `RETREAT` operator cueing. |
 | [cbf_python/experiments/run_hri_validation.py](cbf_python/experiments/run_hri_validation.py) | Main runner for Experiments 1, 2A–2D, and 3 (both `--sim` offline and live hardware). |
 
 ---
@@ -71,9 +71,9 @@ Tape `P1`–`P6` along the Sharework workbench (`table_0` / `rail_0`) facing the
 ### Fullscreen Operator Cue Monitor & `RETREAT` Phase
 When `run_hri_validation.py` runs (and `DISPLAY` is set), it opens an isolated fullscreen window showing **only** the operator's current cue:
 1. **Reach phase:** Displays the colored square marker image (`1`–`6`) matching the physical marker on the table.
-2. **Retreat phase:** Once the operator's **left hand keypoint** (`LEFT_WRIST`, ZED `BODY_18` index `7`) dwells within `human_arrival_radius_m` (`0.15 m`) of the target for `human_arrival_dwell_s` (`0.30 s`, plus `2.5 s` in `exp2c_intrusion`) without single-step tracking jumps exceeding `human_arrival_max_jump_m` (`0.35 m`), the monitor switches to a bold black-on-white **`RETREAT`** screen until all tracked keypoints withdraw behind the workbench (`x >= human_retreat_x_m = 0.60 m` for `human_retreat_dwell_s = 0.30 s`), then immediately cues the next station.
-   - *Safety controller note:* Only **station-arrival detection** is restricted to keypoint `7` (`LEFT_WRIST`). At the controller level, `BCFOptimalController` (`optimal`) and ISO/TS 15066 velocity scaling (`ssm`) continue to use **all** valid tracked human keypoints returned by `bridge.getObstacles()`.
-   - Configure these thresholds under `task_manager:` in [config/hri_validation_program.yaml](config/hri_validation_program.yaml) (`human_arrival_keypoint_index: 7`, `human_arrival_radius_m: 0.15`, `human_arrival_dwell_s: 0.30`, `human_arrival_max_jump_m: 0.35`).
+2. **Retreat phase:** Once the operator's **left hand keypoint** (`LEFT_WRIST`, ZED `BODY_18` index `7`) dwells inside the axis-aligned box around the target (`±human_arrival_tol_x_m = ±0.08 m`, `±human_arrival_tol_y_m = ±0.08 m`, `±human_arrival_tol_z_m = ±0.25 m` — tight horizontally, taller vertically) for `human_arrival_dwell_s` (`0.30 s`, plus `2.5 s` in `exp2c_intrusion`) without single-step tracking jumps exceeding `human_arrival_max_jump_m` (`0.35 m`), the monitor switches to a bold black-on-white **`RETREAT`** screen until all tracked keypoints withdraw behind the workbench (`x >= human_retreat_x_m = 0.60 m` for `human_retreat_dwell_s = 0.30 s`), then immediately cues the next station.
+   - *Safety controller note:* Only **station-arrival detection** is restricted to keypoint `7` (`LEFT_WRIST`). At the controller level, `BCFOptimalController` (`optimal`) and ISO/TS 15066 velocity scaling (`ssm`) continue to use **all** valid tracked human keypoints returned by `bridge.getObstacles()`, and robot goal / shared-goal tolerances remain spherical.
+   - Configure these thresholds under `task_manager:` in [config/hri_validation_program.yaml](config/hri_validation_program.yaml) (`human_arrival_keypoint_index: 7`, `human_arrival_tol_x_m: 0.08`, `human_arrival_tol_y_m: 0.08`, `human_arrival_tol_z_m: 0.25`, `human_arrival_dwell_s: 0.30`, `human_arrival_max_jump_m: 0.35`).
 
 Useful display flags on `run_hri_validation.py`:
 - `--windowed-display`: Show the cue window in a `960×720` window instead of fullscreen.
@@ -108,20 +108,21 @@ Verify both `/joint_states` and live human keypoints report `[PASS]`.
 Use `test_station_detection.py` to verify physical station placement and ZED left-hand (`index 7`, `LEFT_WRIST`) tracking before running any robot experiment. It is strictly read-only:
 - **No robot motion:** never switches controllers, never calls `sendCommand()`, and never waits for `/joint_states` (the UR10e can stay parked or powered off).
 - **No recording:** never instantiates `HriTopicPublisher` and writes no CSV or log files to disk.
-- **Left-hand-only triggering:** monitors only keypoint `7` (`LEFT_WRIST`, preserving exact slot indices across dropped/NaN keypoints) so swinging legs, torso motion, or tracking blurs cannot fake-trigger a station. The display stays on a neutral **`NO STATION`** dark screen until the left hand dwells steadily within `human_arrival_radius_m` (`0.15 m`) for `human_arrival_dwell_s` (`0.30 s`) without single-step jumps above `human_arrival_max_jump_m` (`0.35 m`), then shows that station's marker image (`1`–`6`) fullscreen.
+- **Left-hand-only triggering:** monitors only keypoint `7` (`LEFT_WRIST`, preserving exact slot indices across dropped/NaN keypoints) so swinging legs, torso motion, or tracking blurs cannot fake-trigger a station. The display stays on a neutral **`NO STATION`** dark screen until the left hand dwells steadily inside the axis-aligned box (`±human_arrival_tol_x_m = ±0.08 m`, `±human_arrival_tol_y_m = ±0.08 m`, `±human_arrival_tol_z_m = ±0.25 m`) for `human_arrival_dwell_s` (`0.30 s`) without single-step jumps above `human_arrival_max_jump_m` (`0.35 m`), then shows that station's marker image (`1`–`6`) fullscreen. Robot goal and shared-goal tolerances remain spherical.
+- **Meshcat 3D digital twin (on by default):** opens the Sharework cell in Meshcat showing the live/parked UR10e pose, all `P1`–`P6` station markers with 3D target centers and translucent detection boxes (`2*tol_x × 2*tol_y × 2*tol_z`), all tracked human skeleton keypoints, and a cyan highlight sphere on the tracked left-hand keypoint. Pass `--no-viz` to disable it.
 
 ```bash
 # Fullscreen live preliminary test (Ctrl+C or Esc/q in display window to exit)
 python -m cbf_python.experiments.test_station_detection
 
-# Windowed preview with custom thresholds
-python -m cbf_python.experiments.test_station_detection --windowed --radius 0.15 --dwell 0.30 --max-jump 0.35
+# Windowed preview with custom box tolerances and dwell/jump thresholds
+python -m cbf_python.experiments.test_station_detection --windowed --tol-x 0.08 --tol-y 0.08 --tol-z 0.25 --dwell 0.30 --max-jump 0.35
 
 # Offline dry-run against a skeleton CSV (no ROS required)
 python -m cbf_python.experiments.test_station_detection --sim --no-display --duration 2.0
 ```
 
-Available flags: `--config`, `--hz`, `--radius`, `--dwell`, `--max-jump`, `--keypoint-index`, `--windowed`, `--no-display`, `--sim`, `--csv`, `--world-frame`, and `--duration` (`0` = run until quit).
+Available flags: `--config`, `--hz`, `--tol-x`, `--tol-y`, `--tol-z`, `--radius`, `--dwell`, `--max-jump`, `--keypoint-index`, `--windowed`, `--no-display`, `--no-viz`, `--sim`, `--csv`, `--world-frame`, and `--duration` (`0` = run until quit).
 
 > **Note:** If your live ZED node publishes `BODY_34`/`BODY_38` instead of `BODY_18`, override the left-hand index via `--keypoint-index <idx>` (or `task_manager.human_arrival_keypoint_index` in `config/hri_validation_program.yaml`).
 
@@ -157,7 +158,7 @@ Leave Terminal 1 running across all experiments. Each time Terminal 2 starts a t
 #### Experiment 1 — Blind-Human Replay (Offline)
 
 1. **Park / power off the UR10e.** Start only the ZED 2 / RealSense tracking nodes.
-2. **Record non-yielding human motion (3 min):** The operator stands in front of the workbench and reaches smoothly to each cued station `P1`–`P6` printed in the terminal (cues advance strictly when the **left hand keypoint**, index `7`, dwells steadily at the cued station without jumping `> 0.35 m`, with a `6.0 s` timeout fallback):
+2. **Record non-yielding human motion (3 min):** Opens the fullscreen operator cue monitor (`P1`–`P6` colored square markers ↔ black-on-white `RETREAT`, matching Experiments 2A–2D and 3; use `--windowed-display` or `--no-operator-display` if needed). The operator stands in front of the workbench, reaches smoothly to the displayed station, and withdraws behind `human_retreat_x_m` (`0.60 m`) when `RETREAT` appears (cues advance strictly when the **left hand keypoint**, index `7`, dwells steadily inside the station's box without jumping `> 0.35 m`, with a `6.0 s` timeout fallback per phase):
    ```bash
    python -m cbf_python.experiments.record_blind_human --duration 180 --seed 2026
    ```

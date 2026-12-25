@@ -2,6 +2,7 @@
 
 import ast
 from datetime import datetime
+import math
 from multiprocessing import Process, Queue
 from queue import Empty
 import os
@@ -12,6 +13,83 @@ import pandas as pd
 
 from cbf_python.controllers.gaussian_controller import GaussianControllerConfig, GaussianSet
 from cbf_python.controllers.polynomial_controller import PolynomialControllerConfig
+
+
+def max_overdamped_lambda_acc(
+    tau_exact: float,
+    lambda_vel: float,
+    Tc: float = 0.002,
+) -> float:
+    """Return the maximum lambda_acc keeping the discrete closed-loop at rest overdamped."""
+    tau = float(tau_exact)
+    lv = float(lambda_vel)
+    tc = float(Tc)
+    if tau <= 0.0 or lv <= 0.0 or tc <= 0.0:
+        raise ValueError(
+            f"tau_exact ({tau}), lambda_vel ({lv}), and Tc ({tc}) must all be strictly positive."
+        )
+    mu = math.exp(-tc / tau)
+    b = lv * (tc ** 2)
+    return float((2.0 * (mu ** 2)) / ((1.0 - mu) * (1.0 + 3.0 * mu)) * b)
+
+
+def lambda_pos_from_tau_exact(
+    tau_exact: float,
+    lambda_vel: float,
+    lambda_acc: float,
+    Tc: float = 0.002,
+) -> float:
+    """Invert target overdamped settling time tau_exact to exact QP weight lambda_pos."""
+    tau = float(tau_exact)
+    lv = float(lambda_vel)
+    la = float(lambda_acc)
+    tc = float(Tc)
+    c_max = max_overdamped_lambda_acc(tau, lv, tc)
+    if la < 0.0 or la > c_max:
+        raise ValueError(
+            f"lambda_acc ({la:.4e}) must be in [0, {c_max:.4e}] for overdamped tau_exact={tau:.4f}s."
+        )
+    mu = math.exp(-tc / tau)
+    b = lv * (tc ** 2)
+    a = (1.0 - mu) * (b * mu - la * (1.0 - mu)) / (mu * (1.0 + mu))
+    return float(4.0 * a / (tc ** 4))
+
+
+def compute_closed_loop_settling(
+    lambda_pos: float,
+    lambda_vel: float,
+    lambda_acc: float,
+    Tc: float = 0.002,
+) -> Tuple[float, bool, float]:
+    """Compute exact (tau_exact_s, is_oscillatory, damping_zeta) for the unconstrained QP at rest."""
+    lp = float(lambda_pos)
+    lv = float(lambda_vel)
+    la = float(lambda_acc)
+    tc = float(Tc)
+    P = lp * 0.25 * (tc ** 4) + lv * (tc ** 2) + la
+    if P <= 0.0:
+        return math.inf, False, 0.0
+
+    Kp = (lp * 0.5 * (tc ** 2)) / P
+    Kd = (lp * 0.5 * (tc ** 3) + lv * tc) / P
+    A = np.array(
+        [
+            [1.0 - 0.5 * (tc ** 2) * Kp, tc - 0.5 * (tc ** 2) * Kd],
+            [-tc * Kp, 1.0 - tc * Kd],
+        ],
+        dtype=np.float64,
+    )
+    eigs = np.linalg.eigvals(A)
+    rho = float(np.max(np.abs(eigs)))
+    tau_exact = (-tc / math.log(rho)) if rho < 1.0 else math.inf
+    is_osc = bool(np.any(np.abs(np.imag(eigs)) > 1e-6))
+    if not is_osc:
+        zeta = 1.0
+    else:
+        s0 = np.log(complex(eigs[0])) / tc
+        wn = abs(s0)
+        zeta = float(-s0.real / wn) if wn > 0.0 else 0.0
+    return float(tau_exact), is_osc, float(zeta)
 
 
 def save_data(study: Any, filename: str = "trials.csv", top_n: int = 5) -> None:
@@ -106,6 +184,12 @@ def save_data_multiobj(
     cols_for_uniqueness = [c for c in df_sorted.columns if c.startswith("values_") or c.startswith("params_")]
 
     top_samples = df_sorted.drop_duplicates(subset=cols_for_uniqueness, keep="first").head(n_samples).copy()
+    # Mirror derived lambda weights from user_attrs into params_* for load_controller_params_from_csv compatibility
+    for name in ("lambda_pos", "lambda_vel", "lambda_acc"):
+        p_col = f"params_{name}"
+        u_col = f"user_attrs_{name}"
+        if p_col not in top_samples.columns and u_col in top_samples.columns:
+            top_samples[p_col] = top_samples[u_col]
     top_samples.insert(0, "timestamp", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     top_samples.insert(1, "study_name", study.study_name)
 
