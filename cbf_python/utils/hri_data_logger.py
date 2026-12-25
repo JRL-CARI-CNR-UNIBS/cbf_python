@@ -109,13 +109,32 @@ def commanded_joints_header(dof: int) -> List[str]:
     return cols
 
 
+EVENT_CSV_HEADER: List[str] = [
+    "time",
+    "ros_time",
+    "event_type",
+    "r_start",
+    "r_goal",
+    "h_goal",
+    "human_phase",
+    "detail",
+]
+
+
 def cbf_results_header() -> List[str]:
-    """Column header matching legacy TrajectoryLoggerNode cbf_results.csv (13 cols)."""
+    """Column header for cbf_results.csv with full barrier, uncertainty, and timing telemetry (28 cols)."""
     return [
         "time",
+        "ros_time",
         "h_min",
         "d_min",
+        "d_true_min",
+        "robust_margin",
+        "tau_star",
+        "tau_branch_id",
         "trajectory_error",
+        "cart_traj_error",
+        "max_tube_ratio",
         "pos_ee_x",
         "pos_ee_y",
         "pos_ee_z",
@@ -124,13 +143,21 @@ def cbf_results_header() -> List[str]:
         "vel_ee_z",
         "v_r_min",
         "v_h_min",
+        "a_h_min",
         "scaling",
+        "cbf_active",
+        "cbf_dual_max",
+        "crit_seg_idx",
+        "crit_kp_idx",
+        "qp_solve_ms",
+        "loop_total_ms",
+        "deadline_missed",
     ]
 
 
 def human_positions_header(n_keypoints: int) -> List[str]:
-    """Column header for 3D skeleton keypoints (61 cols for 20 keypoints)."""
-    cols = ["time"]
+    """Column header for 3D skeleton keypoints (62 cols for 20 keypoints: time, ros_time, xyz...)."""
+    cols = ["time", "ros_time"]
     for i in range(n_keypoints):
         cols.extend([
             f"human_keypoint_{i}_x",
@@ -141,8 +168,8 @@ def human_positions_header(n_keypoints: int) -> List[str]:
 
 
 def ctrl_status_header() -> List[str]:
-    """Column header for numeric controller status (2 cols)."""
-    return ["time", "status"]
+    """Column header for numeric controller status (3 cols)."""
+    return ["time", "ros_time", "status"]
 
 
 class _JsonBridgePublisher(Node):
@@ -165,6 +192,7 @@ class _JsonBridgePublisher(Node):
         )
         self._pub_meta = self.create_publisher(String, "hri_run_metadata", qos_meta)
         self._pub_ep = self.create_publisher(String, "hri_episode_summary", qos_ep)
+        self._pub_event = self.create_publisher(String, "hri_event", qos_ep)
 
     def publish_metadata(self, meta: Dict[str, Any]) -> None:
         msg = String()
@@ -175,6 +203,11 @@ class _JsonBridgePublisher(Node):
         msg = String()
         msg.data = json.dumps(ep_row)
         self._pub_ep.publish(msg)
+
+    def publish_event(self, event_row: Dict[str, Any]) -> None:
+        msg = String()
+        msg.data = json.dumps(event_row)
+        self._pub_event.publish(msg)
 
 
 class HriTopicPublisher:
@@ -301,25 +334,50 @@ class HriTopicPublisher:
         scaling: float,
         obs_pos: Optional[np.ndarray],
         status_str: str,
+        ros_time: Optional[float] = None,
+        d_true_min: float = 0.0,
+        robust_margin: float = 0.0,
+        tau_star: float = 0.0,
+        tau_branch_id: int = -1,
+        cart_traj_error: float = 0.0,
+        max_tube_ratio: float = 0.0,
+        ah_min: float = 0.0,
+        cbf_active: float = 0.0,
+        cbf_dual_max: float = 0.0,
+        crit_seg_idx: int = -1,
+        crit_kp_idx: int = -1,
+        qp_solve_ms: float = 0.0,
+        loop_total_ms: float = 0.0,
+        deadline_missed: float = 0.0,
     ) -> None:
         """Publish one 500 Hz control-step telemetry packet over ROS 2 topics."""
         if not self.enabled or self._closed:
             return
 
-        if self._pub_joint_target is not None:
-            self._pub_joint_target.publish_once(t, nom_q, nom_dq, nom_ddq)
-        if self._pub_joint_command is not None:
-            self._pub_joint_command.publish_once(t, cmd_q, cmd_dq, cmd_ddq)
-        if self._pub_sim_joint_states is not None:
-            self._pub_sim_joint_states.publish_once(t, cmd_q, cmd_dq, cmd_ddq)
+        rt = float(t if ros_time is None else ros_time)
 
-        # DoubleArrayPublisher sends data verbatim, so prepend time t to each payload
+        # Stamp JointState topics with synchronized ROS clock time so real /joint_states aligns 1-to-1
+        if self._pub_joint_target is not None:
+            self._pub_joint_target.publish_once(rt, nom_q, nom_dq, nom_ddq)
+        if self._pub_joint_command is not None:
+            self._pub_joint_command.publish_once(rt, cmd_q, cmd_dq, cmd_ddq)
+        if self._pub_sim_joint_states is not None:
+            self._pub_sim_joint_states.publish_once(rt, cmd_q, cmd_dq, cmd_ddq)
+
+        # DoubleArrayPublisher sends data verbatim, so prepend [time, ros_time] to each payload
         if self._pub_cbf_out is not None:
             cbf_payload = [
                 float(t),
+                rt,
                 float(h_min),
                 float(d_min),
+                float(d_true_min),
+                float(robust_margin),
+                float(tau_star),
+                float(tau_branch_id),
                 float(trajectory_error),
+                float(cart_traj_error),
+                float(max_tube_ratio),
                 float(ee_pos[0]),
                 float(ee_pos[1]),
                 float(ee_pos[2]),
@@ -328,17 +386,25 @@ class HriTopicPublisher:
                 float(ee_vel[2]),
                 float(vr_min),
                 float(vh_min),
+                float(ah_min),
                 float(scaling),
+                float(cbf_active),
+                float(cbf_dual_max),
+                float(crit_seg_idx),
+                float(crit_kp_idx),
+                float(qp_solve_ms),
+                float(loop_total_ms),
+                float(deadline_missed),
             ]
-            self._pub_cbf_out.publish_once(t, cbf_payload)
+            self._pub_cbf_out.publish_once(rt, cbf_payload)
 
         if self._pub_human_pos is not None:
             kp_vals = self._format_human_keypoints(obs_pos)
-            self._pub_human_pos.publish_once(t, [float(t)] + kp_vals)
+            self._pub_human_pos.publish_once(rt, [float(t), rt] + kp_vals)
 
         if self._pub_ctrl_status is not None:
             status_code = encode_controller_status(status_str)
-            self._pub_ctrl_status.publish_once(t, [float(t), float(status_code)])
+            self._pub_ctrl_status.publish_once(rt, [float(t), rt, float(status_code)])
 
     def publish_episode(self, ep_row: Optional[Dict[str, Any]]) -> None:
         """Publish a completed episode summary row as JSON."""
@@ -346,6 +412,13 @@ class HriTopicPublisher:
             return
         if self._pub_json is not None:
             self._pub_json.publish_episode(ep_row)
+
+    def publish_event(self, event_row: Optional[Dict[str, Any]]) -> None:
+        """Publish a discrete experiment event marker row as JSON."""
+        if not self.enabled or self._closed or event_row is None:
+            return
+        if self._pub_json is not None:
+            self._pub_json.publish_event(event_row)
 
     def close(self) -> None:
         """Flush bus, publish test_start=False, and destroy publisher nodes."""

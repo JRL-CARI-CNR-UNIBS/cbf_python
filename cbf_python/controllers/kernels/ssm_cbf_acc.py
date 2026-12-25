@@ -67,7 +67,7 @@ def range_state_derivative_numba(v_r: np.ndarray, v_h: np.ndarray):
 # 2) Core Distance and Stopping-Horizon Extrema
 # ------------------------------------------------------------
 @njit(cache=True, fastmath=True)
-def dmin_and_jacobian_numba(
+def dmin_jacobian_and_tau_numba(
     d: float,
     v_r: float,
     v_h: float,
@@ -78,27 +78,15 @@ def dmin_and_jacobian_numba(
     tc: float = 0.0,
 ):
     """
-    Calculate the predicted minimum separation distance and its analytic Jacobian.
+    Calculate the predicted minimum separation distance, its analytic Jacobian,
+    the active minimizer time tau*, and its branch identifier.
 
-    Evaluates prospective distance along the line-of-sight stopping trajectory:
-        Phase 1: tau in [t0, tr] (Reaction Phase)
-            d(tau) = d + (v_r - v_h)*tau - 0.5*a_h*tau^2
-        Phase 2: tau in (tr, tf] (Braking Phase)
-            d(tau) = d + (v_r - v_h)*tau - 0.5*a_h*tau^2 + 0.5*a_max*(tau - tr)^2
-
-    Parameters:
-        d: Current distance between robot and human keypoint [m]
-        v_r: Robot projected velocity along line of sight [m/s] (< 0 approaches human)
-        v_h: Human projected velocity along line of sight [m/s] (> 0 approaches robot)
-        a_h: Human projected acceleration along line of sight [m/s^2]
-        tr: System reaction time [s] (sensing, communication, and actuation delay)
-        a_max: Robot maximum braking deceleration capability [m/s^2] (positive scalar)
-        atol: Numerical tolerance for zero comparisons and deduplication
-        tc: Control cycle sampling period [s]; enforces causality lower bound (t0 >= tc)
-
-    Returns:
-        d_min: Minimum separation distance over the prospective horizon [m]
-        jac: Sensitivity vector [dd_min/dd, dd_min/dv_r, dd_min/dv_h, dd_min/da_h]
+    Branch IDs:
+        0: t0 = max(tc, 0) (causality lower bound / dt)
+        1: t1 = tau1 (stationary point during reaction phase)
+        2: t2 = Tr (reaction time boundary)
+        3: t3 = tau2 (stationary point during braking phase)
+        4: t4 = Tf (terminal full stop instant)
     """
     if a_max <= 0.0:
         raise ValueError("a_max must be positive.")
@@ -138,33 +126,35 @@ def dmin_and_jacobian_numba(
             t3 = t3_raw
             has_t3 = True
 
-    # Collect candidate extrema
+    # Collect candidate extrema along with their branch IDs
     uniq = np.empty(5, dtype=np.float64)
+    bids = np.empty(5, dtype=np.int64)
     n = 0
 
-    def add_candidate(tt):
+    def add_candidate(tt, bid):
         nonlocal n
         for k in range(n):
             if abs(tt - uniq[k]) <= atol:
                 return
         uniq[n] = tt
+        bids[n] = bid
         n += 1
 
     if v_r < 0.0:
         # Robot moving toward human: braking phase is relevant
-        add_candidate(t0)
-        add_candidate(t2)
-        add_candidate(t4)
+        add_candidate(t0, 0)
+        add_candidate(t2, 2)
+        add_candidate(t4, 4)
         if has_t1:
-            add_candidate(t1)
+            add_candidate(t1, 1)
         if has_t3:
-            add_candidate(t3)
+            add_candidate(t3, 3)
     else:
         # Robot moving away or stationary: evaluation bounded by reaction phase
-        add_candidate(t0)
-        add_candidate(t2)
+        add_candidate(t0, 0)
+        add_candidate(t2, 2)
         if has_t1:
-            add_candidate(t1)
+            add_candidate(t1, 1)
 
     # Evaluate distance trajectory at each candidate instant
     vals = np.empty(n, dtype=np.float64)
@@ -184,6 +174,7 @@ def dmin_and_jacobian_numba(
             i_min = i
 
     t_star = uniq[i_min]
+    branch_id = bids[i_min]
     d_min = best
 
     # Analytic sensitivity of d_min w.r.t [d, v_r, v_h, a_h]
@@ -196,28 +187,28 @@ def dmin_and_jacobian_numba(
             jac[1] = t0
             jac[2] = -t0
             jac[3] = -0.5 * (t0 * t0)
-        return d_min, jac
+        return d_min, jac, t_star, 0
 
     if has_t1 and abs(t_star - t1) <= atol:
         jac[0] = 1.0
         jac[1] = t1
         jac[2] = -t1
         jac[3] = -0.5 * (t1 * t1)
-        return d_min, jac
+        return d_min, jac, t_star, 1
 
     if abs(t_star - t2) <= atol:
         jac[0] = 1.0
         jac[1] = t2
         jac[2] = -t2
         jac[3] = -0.5 * (t2 * t2)
-        return d_min, jac
+        return d_min, jac, t_star, 2
 
     if has_t3 and abs(t_star - t3) <= atol:
         jac[0] = 1.0
         jac[1] = t3
         jac[2] = -t3
         jac[3] = -0.5 * (t3 * t3)
-        return d_min, jac
+        return d_min, jac, t_star, 3
 
     # Terminal stopping boundary instant t4 = tr - v_r / a_max
     if abs(t_star - t4) <= atol:
@@ -229,14 +220,55 @@ def dmin_and_jacobian_numba(
         if t_dec > atol:
             dotd_t4_now = v_diff - a_max * t2 - m * t4
             jac[1] += -dotd_t4_now / a_max
-        return d_min, jac
+        return d_min, jac, t_star, 4
 
+    return d_min, jac, t_star, branch_id
+
+
+@njit(cache=True, fastmath=True)
+def dmin_and_jacobian_numba(
+    d: float,
+    v_r: float,
+    v_h: float,
+    a_h: float,
+    tr: float,
+    a_max: float,
+    atol: float,
+    tc: float = 0.0,
+):
+    """Calculate the predicted minimum separation distance and its analytic Jacobian."""
+    d_min, jac, _, _ = dmin_jacobian_and_tau_numba(d, v_r, v_h, a_h, tr, a_max, atol, tc)
     return d_min, jac
 
 
 # ------------------------------------------------------------
 # 3) Control Barrier Function Evaluation
 # ------------------------------------------------------------
+@njit(cache=True, fastmath=True)
+def h_jacobian_and_tau_numba(
+    d: float,
+    v_r: float,
+    v_h: float,
+    a_h: float,
+    tr: float,
+    a_max: float,
+    C: float,
+    atol: float,
+    tc: float = 0.0,
+):
+    """Compute barrier margin h, gradient w.r.t [d, v_r, v_h, a_h], tau*, and branch_id."""
+    d_min, dist_jac, t_star, branch_id = dmin_jacobian_and_tau_numba(d, v_r, v_h, a_h, tr, a_max, atol, tc)
+
+    h_val = d_min - C
+    h_jac = np.empty(4, dtype=np.float64)
+    h_jac[0] = dist_jac[0]
+    h_jac[1] = dist_jac[1]
+    h_jac[2] = dist_jac[2]
+    h_jac[3] = dist_jac[3]
+
+    return h_val, h_jac, t_star, branch_id
+
+
 @njit(cache=True, fastmath=True)
 def h_and_jacobian_numba(
     d: float,
@@ -249,38 +281,8 @@ def h_and_jacobian_numba(
     atol: float,
     tc: float = 0.0,
 ):
-    """
-    Compute the Control Barrier Function h and its gradient w.r.t [d, v_r, v_h, a_h].
-
-    The safe set C_safe is defined as:
-        C_safe = { x | h(x) >= 0 }
-    where:
-        h = d_min - C
-    with C representing the minimum required clearance distance [m].
-
-    Parameters:
-        d: Current separation distance [m]
-        v_r, v_h: Projected velocities along line of sight [m/s]
-        a_h: Projected human acceleration [m/s^2]
-        tr: Reaction time [s]
-        a_max: Braking deceleration capability [m/s^2]
-        C: Safety separation threshold [m]
-        atol: Numerical comparison tolerance
-        tc: Sampling period [s]
-
-    Returns:
-        h_val: Barrier margin value [m] (h >= 0 indicates membership in safe set)
-        h_jac: Barrier gradient vector [dh/dd, dh/dv_r, dh/dv_h, dh/da_h]
-    """
-    d_min, dist_jac = dmin_and_jacobian_numba(d, v_r, v_h, a_h, tr, a_max, atol, tc)
-
-    h_val = d_min - C
-    h_jac = np.empty(4, dtype=np.float64)
-    h_jac[0] = dist_jac[0]
-    h_jac[1] = dist_jac[1]
-    h_jac[2] = dist_jac[2]
-    h_jac[3] = dist_jac[3]
-
+    """Compute the Control Barrier Function h and its gradient w.r.t [d, v_r, v_h, a_h]."""
+    h_val, h_jac, _, _ = h_jacobian_and_tau_numba(d, v_r, v_h, a_h, tr, a_max, C, atol, tc)
     return h_val, h_jac
 
 
@@ -473,7 +475,7 @@ def compute_g_Lie_terms_numba(
 
 
 @njit(cache=True, fastmath=True)
-def compute_h_lie_and_grad_numba(
+def compute_h_lie_grad_tau_numba(
     translation_bt: np.ndarray,
     obs_pos: np.ndarray,
     vel_lineare: np.ndarray,
@@ -489,8 +491,7 @@ def compute_h_lie_and_grad_numba(
     dv_link_over_L: np.ndarray = np.zeros(3, dtype=np.float64),
 ):
     """
-    Compute barrier margin h, drift Lie derivative L_f h, control Lie derivative L_g h,
-    and full feature gradient Jh_psi = grad_psi h = [dh/dd, dh/dvr, dh/dvh, dh/dah].
+    Compute barrier margin h, Lie derivatives, feature gradient, tau*, branch_id, and a_h.
     """
     r0 = translation_bt[0] - obs_pos[0]
     r1 = translation_bt[1] - obs_pos[1]
@@ -514,8 +515,8 @@ def compute_h_lie_and_grad_numba(
     v_h = u0 * v_obs[0] + u1 * v_obs[1] + u2 * v_obs[2]
     a_h = u0 * obs_acc[0] + u1 * obs_acc[1] + u2 * obs_acc[2]
 
-    # Evaluate predictive stopping-horizon barrier and its feature-space gradient
-    h, Jh_psi = h_and_jacobian_numba(d, v_r, v_h, a_h, Tr, a_s, C, atol, tc)
+    # Evaluate predictive stopping-horizon barrier, feature-space gradient, and active minimizer
+    h, Jh_psi, t_star, branch_id = h_jacobian_and_tau_numba(d, v_r, v_h, a_h, Tr, a_s, C, atol, tc)
 
     # Fast contraction of feature Jacobian with system drift f and input matrix g
     Jpsi_f, Jpsi_g = jacobian_psi_times_fg_fast_numba(
@@ -532,6 +533,33 @@ def compute_h_lie_and_grad_numba(
     Lie_g_h[2] += Jh_psi[0] * Jpsi_g[0, 2] + Jh_psi[1] * Jpsi_g[1, 2] + Jh_psi[2] * Jpsi_g[2, 2] + Jh_psi[3] * Jpsi_g[3, 2]
 
     h_chi = Jh_psi[0]
+    return h, Lie_f_h, Lie_g_h, d, v_r, v_h, h_chi, Jh_psi, t_star, branch_id, a_h
+
+
+@njit(cache=True, fastmath=True)
+def compute_h_lie_and_grad_numba(
+    translation_bt: np.ndarray,
+    obs_pos: np.ndarray,
+    vel_lineare: np.ndarray,
+    v_obs: np.ndarray,
+    Tr: float,
+    a_s: float,
+    C: float,
+    obs_acc: np.ndarray,
+    atol: float,
+    tc: float = 0.0,
+    r_total: float = 0.0,
+    e_axis: np.ndarray = np.zeros(3, dtype=np.float64),
+    dv_link_over_L: np.ndarray = np.zeros(3, dtype=np.float64),
+):
+    """
+    Compute barrier margin h, drift Lie derivative L_f h, control Lie derivative L_g h,
+    and full feature gradient Jh_psi = grad_psi h = [dh/dd, dh/dvr, dh/dvh, dh/dah].
+    """
+    h, Lie_f_h, Lie_g_h, d, v_r, v_h, h_chi, Jh_psi, _, _, _ = compute_h_lie_grad_tau_numba(
+        translation_bt, obs_pos, vel_lineare, v_obs, Tr, a_s, C, obs_acc, atol, tc,
+        r_total, e_axis, dv_link_over_L
+    )
     return h, Lie_f_h, Lie_g_h, d, v_r, v_h, h_chi, Jh_psi
 
 
@@ -561,7 +589,7 @@ def compute_h_and_lie_numba(
 # 7) Full Joint-Space Constraint Assembly
 # ------------------------------------------------------------
 @njit(cache=True, fastmath=True)
-def compute_h_and_constraints_numba(
+def compute_h_and_constraints_full_numba(
     translation_bt: np.ndarray,
     obs_pos: np.ndarray,
     vel_lineare: np.ndarray,
@@ -583,49 +611,40 @@ def compute_h_and_constraints_numba(
     r_total: float = 0.0,
     e_axis: np.ndarray = np.zeros(3, dtype=np.float64),
     dv_link_over_L: np.ndarray = np.zeros(3, dtype=np.float64),
+    uncertainty_mode_id: int = 0,
 ):
     """
-    Assemble the linear inequality row and lower bound for the QP joint-acceleration optimization.
+    Assemble the linear inequality row and lower bound for the QP joint-acceleration optimization,
+    and return full diagnostic telemetry (robust_margin, tau*, branch_id, a_h).
 
-    Mathematical Mapping:
-        The Cartesian acceleration mu = dot{v}_r is related to joint acceleration u = ddot{q} via:
-            mu = J_lin * u + dJ_lin * dq
-        Substituting into the Robust Control Barrier Function inequality:
-            L_f h + L_g h * (J_lin * u + dJ_lin * dq) >= -gamma * (h - margin)
-        Rearranging into standard QP constraint form (A_cbf * u >= bound):
-            (L_g h * J_lin) * u >= - (L_g h * dJ_lin * dq) - L_f h - gamma * (h - margin)
-
-    Parameters:
-        translation_bt: Monitored robot frame position [m] (3,)
-        obs_pos: Obstacle / keypoint position [m] (3,)
-        vel_lineare: Robot linear velocity [m/s] (3,)
-        v_obs: Obstacle velocity [m/s] (3,)
-        Tr: Reaction time [s]
-        a_s: Braking capability [m/s^2]
-        C: Safety separation clearance [m]
-        obs_acc: Obstacle acceleration [m/s^2] (3,)
-        atol: Comparison tolerance
-        Jlin: Translational Jacobian of the monitored robot frame (3, nq)
-        dJlin: Time derivative of translational Jacobian (3, nq)
-        dq: Current robot joint velocities [rad/s] (nq,)
-        gamma: Barrier filter responsiveness gain [1/s]
-        HAS_CBF: Boolean flag enabling barrier enforcement
-        delta_H: Scalar uncertainty margin [m]
-        tc: Sampling period [s]
-        sigma_psi: Standard deviations [sigma_d, sigma_vr, sigma_vh, sigma_ah] for ellipsoidal uncertainty
-        beta: Confidence scaling factor (e.g. 3.0 for 99.7% Gaussian confidence)
-
-    Returns:
-        h: Barrier margin [m]
-        constraint_row: Gradient row vector w.r.t joint accelerations in R^(nq)
-        constraint_bound: Scalar lower bound for QP inequality constraint
-        d: Current distance [m]
-        vr, vh: Projected velocities along line of sight [m/s]
+    uncertainty_mode_id:
+        0 ("dynamic"): state-dependent beta * sigma_eff(tau*) if sigma_psi nonzero, else scalar delta_H
+        1 ("none"):    robust_margin = 0.0 (beta = 0 ablation)
+        2 ("static"):  constant worst-case margin delta_H (applied as -gamma * (h - delta_H))
     """
-    h, Lie_f_h, Lie_g_h, d, vr, vh, h_chi, Jh_psi = compute_h_lie_and_grad_numba(
+    h, Lie_f_h, Lie_g_h, d, vr, vh, h_chi, Jh_psi, t_star, branch_id, a_h = compute_h_lie_grad_tau_numba(
         translation_bt, obs_pos, vel_lineare, v_obs, Tr, a_s, C, obs_acc, atol, tc,
         r_total, e_axis, dv_link_over_L
     )
+
+    # Always compute robust_margin for telemetry (even when HAS_CBF=False)
+    has_covariance = (sigma_psi[0] > 0.0 or sigma_psi[1] > 0.0 or sigma_psi[2] > 0.0 or sigma_psi[3] > 0.0)
+    robust_margin = 0.0
+    if uncertainty_mode_id == 1:
+        robust_margin = 0.0
+    elif uncertainty_mode_id == 2:
+        robust_margin = delta_H
+    else:
+        if has_covariance:
+            sigma_eff = np.sqrt(
+                (Jh_psi[0] * sigma_psi[0]) ** 2 +
+                (Jh_psi[1] * sigma_psi[1]) ** 2 +
+                (Jh_psi[2] * sigma_psi[2]) ** 2 +
+                (Jh_psi[3] * sigma_psi[3]) ** 2
+            )
+            robust_margin = beta * sigma_eff
+        else:
+            robust_margin = delta_H
 
     n = Jlin.shape[1]
     constraint_row = np.zeros(n, dtype=np.float64)
@@ -653,24 +672,50 @@ def compute_h_and_constraints_numba(
         for j in range(n):
             lg_dJ_dq += tmp[j] * dq[j]
 
-        # Calculate robust margin:
-        # If full covariance/standard deviations are provided, use state-dependent quadratic form
-        # sigma_eff = sqrt(grad_psi_h * Sigma_psi * grad_psi_h^T)
-        has_covariance = (sigma_psi[0] > 0.0 or sigma_psi[1] > 0.0 or sigma_psi[2] > 0.0 or sigma_psi[3] > 0.0)
-        if has_covariance:
-            sigma_eff = np.sqrt(
-                (Jh_psi[0] * sigma_psi[0]) ** 2 +
-                (Jh_psi[1] * sigma_psi[1]) ** 2 +
-                (Jh_psi[2] * sigma_psi[2]) ** 2 +
-                (Jh_psi[3] * sigma_psi[3]) ** 2
-            )
-            robust_margin = beta * sigma_eff
-            # Correct robust CBF constraint: minus sign, dimensional consistency [m/s]
+        if uncertainty_mode_id == 1:
+            constraint_bound = -lg_dJ_dq - Lie_f_h - gamma * h
+        elif uncertainty_mode_id == 2:
             constraint_bound = -lg_dJ_dq - Lie_f_h - gamma * (h - robust_margin)
         else:
-            # Scalar uncertainty bound (backward-compatible)
-            constraint_bound = -lg_dJ_dq - Lie_f_h - gamma * h - h_chi * delta_H
+            if has_covariance:
+                constraint_bound = -lg_dJ_dq - Lie_f_h - gamma * (h - robust_margin)
+            else:
+                # Scalar uncertainty bound (backward-compatible)
+                constraint_bound = -lg_dJ_dq - Lie_f_h - gamma * h - h_chi * delta_H
 
+    return h, constraint_row, constraint_bound, d, vr, vh, robust_margin, t_star, branch_id, a_h
+
+
+@njit(cache=True, fastmath=True)
+def compute_h_and_constraints_numba(
+    translation_bt: np.ndarray,
+    obs_pos: np.ndarray,
+    vel_lineare: np.ndarray,
+    v_obs: np.ndarray,
+    Tr: float,
+    a_s: float,
+    C: float,
+    obs_acc: np.ndarray,
+    atol: float,
+    Jlin: np.ndarray,
+    dJlin: np.ndarray,
+    dq: np.ndarray,
+    gamma: float,
+    HAS_CBF: bool,
+    delta_H: float = 0.0,
+    tc: float = 0.0,
+    sigma_psi: np.ndarray = np.zeros(4, dtype=np.float64),
+    beta: float = 3.0,
+    r_total: float = 0.0,
+    e_axis: np.ndarray = np.zeros(3, dtype=np.float64),
+    dv_link_over_L: np.ndarray = np.zeros(3, dtype=np.float64),
+):
+    """Backward-compatible wrapper returning (h, constraint_row, constraint_bound, d, vr, vh)."""
+    h, constraint_row, constraint_bound, d, vr, vh, _, _, _, _ = compute_h_and_constraints_full_numba(
+        translation_bt, obs_pos, vel_lineare, v_obs, Tr, a_s, C, obs_acc, atol,
+        Jlin, dJlin, dq, gamma, HAS_CBF, delta_H, tc, sigma_psi, beta,
+        r_total, e_axis, dv_link_over_L, 0
+    )
     return h, constraint_row, constraint_bound, d, vr, vh
 
 

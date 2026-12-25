@@ -122,33 +122,6 @@ def _is_world_frame_csv(csv_path: Path) -> bool:
         return False
 
 
-def _compute_true_clearance(
-    q: np.ndarray,
-    model: pin.Model,
-    data: pin.Data,
-    frame_ids: List[int],
-    obs_pos: np.ndarray,
-    c_margin: float,
-) -> tuple[float, float]:
-    """Compute true (d_min, h_min) externally when running unfiltered --controller nominal."""
-    # Because nominal mode calls ctrl.step() with empty obstacles, we must evaluate
-    # actual robot-to-human separation separately for fair safety comparison.
-    if obs_pos is None or obs_pos.size == 0:
-        return 999.0, 999.0
-    valid = np.all(np.isfinite(obs_pos), axis=1)
-    if not np.any(valid):
-        return 999.0, 999.0
-    pts = obs_pos[valid]
-    pin.framesForwardKinematics(model, data, q)
-    d_min = math.inf
-    for fid in frame_ids:
-        fp = data.oMf[fid].translation
-        d = float(np.min(np.linalg.norm(pts - fp[None, :], axis=1)))
-        if d < d_min:
-            d_min = d
-    return d_min, d_min - c_margin
-
-
 def main() -> None:
     # --- 0. Parse CLI arguments ---
     exp_choices = [
@@ -164,8 +137,18 @@ def main() -> None:
     parser.add_argument(
         "--controller",
         default="optimal",
-        choices=["optimal", "ssm", "nominal"],
-        help="Controller mode: 'optimal' (CBF-QP), 'ssm' (ISO/TS 15066 velocity scaling only), or 'nominal' (unfiltered, offline only).",
+        choices=["optimal", "ssm", "ssm_meas_vel", "nominal"],
+        help=(
+            "Controller mode: 'optimal' (CBF-QP), 'ssm' (ISO 10218 classical velocity scaling, "
+            "worst-case v_h), 'ssm_meas_vel' (ISO 10218 velocity scaling with measured v_h), "
+            "or 'nominal' (unfiltered, offline only)."
+        ),
+    )
+    parser.add_argument(
+        "--uncertainty-mode",
+        default=None,
+        choices=["dynamic", "none", "static"],
+        help="Override controller.cbf_uncertainty_mode ('dynamic', 'none' [beta=0, offline only], 'static').",
     )
     parser.add_argument("--config", default="hri_validation_program.yaml", help="YAML config filename in config/.")
     parser.add_argument("--csv", default=None, help="Optional skeleton CSV override for FakeCommandBridge.")
@@ -228,11 +211,17 @@ def main() -> None:
     elif args.rank is not None:
         ctrl_cfg["rank"] = args.rank
         ctrl_cfg.pop("trial_number", None)
+    if args.uncertainty_mode is not None:
+        ctrl_cfg["cbf_uncertainty_mode"] = args.uncertainty_mode
 
-    # Hard safety interlock: never allow CBF-OFF (--controller nominal) on physical hardware
+    # Hard safety interlock: never allow unsafe ablations on physical hardware
     use_bridge = bool(exp_cfg.get("use_bridge", False)) and (not args.sim)
+    eff_uncertainty_mode = str(ctrl_cfg.get("cbf_uncertainty_mode", "dynamic")).strip().lower()
     if args.controller == "nominal" and use_bridge:
         print("[SAFETY BLOCK] Refusing to run '--controller nominal' (CBF OFF) on real hardware! Use --sim or exp1_blind_replay.")
+        sys.exit(2)
+    if args.controller == "optimal" and eff_uncertainty_mode == "none" and use_bridge:
+        print("[SAFETY BLOCK] Refusing to run '--uncertainty-mode none' (beta=0 ablation) on real hardware! Use --sim or exp1_blind_replay.")
         sys.exit(2)
 
     duration = float(args.duration if args.duration is not None else exp_cfg.get("duration", 60.0))
@@ -246,6 +235,11 @@ def main() -> None:
     cfg = ControllerConfig()
     populate_controller_config(cfg, ctrl_cfg)
     csv_meta = populate_controller_from_params_config(cfg, ctrl_cfg, verbose=True)
+
+    if args.controller == "ssm_meas_vel":
+        cfg.ssm_use_measured_velocity = True
+    elif args.controller == "ssm":
+        cfg.ssm_use_measured_velocity = False
 
     delta_deg = float(
         csv_meta.get("delta_deg")
@@ -326,6 +320,7 @@ def main() -> None:
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     n_human_keypoints = int(log_cfg.get("n_human_keypoints", 20))
     publish_ros_topics = (not args.no_ros_logs) and bool(log_cfg.get("publish_ros_topics", True))
+    t0_ros = time.time()
     run_metadata = {
         "experiment": args.exp,
         "controller": args.controller,
@@ -334,10 +329,28 @@ def main() -> None:
         "duration_s": duration,
         "seed": args.seed if args.seed is not None else exp_cfg.get("seed", 2026),
         "timestamp": stamp,
+        "t0_ros_s": t0_ros,
         "config_file": args.config,
         "params_filename": csv_meta.get("source_file") if csv_meta else ctrl_cfg.get("params_filename"),
         "rank": csv_meta.get("rank") if csv_meta else ctrl_cfg.get("rank"),
         "trial_number": csv_meta.get("trial_number") if csv_meta else ctrl_cfg.get("trial_number"),
+        "cbf_uncertainty_mode": cfg.cbf_uncertainty_mode,
+        "C_0": float(cfg.C_0),
+        "beta": float(cfg.beta),
+        "T_f_bar": float(cfg.T_f_bar),
+        "sigma_p": float(cfg.sigma_p),
+        "sigma_v": float(cfg.sigma_v),
+        "sigma_a": float(cfg.sigma_a),
+        "static_robust_margin": float(cfg.static_robust_margin),
+        "Tr": float(cfg.Tr),
+        "a_s": float(cfg.a_s),
+        "use_capsules": bool(cfg.use_capsules),
+        "robot_capsule_radius": float(cfg.robot_capsule_radius),
+        "human_capsule_radius": float(cfg.human_capsule_radius),
+        "ssm_use_capsules": bool(cfg.use_capsules if cfg.ssm_use_capsules is None else cfg.ssm_use_capsules),
+        "ssm_margin": float(cfg.effective_ssm_margin),
+        "ssm_human_max_speed": float(cfg.ssm_human_max_speed),
+        "ssm_use_measured_velocity": bool(cfg.ssm_use_measured_velocity),
         "n_human_keypoints": n_human_keypoints,
         "publish_ros_topics": publish_ros_topics,
         "status_encoding": {k: int(v) for k, v in STATUS_ENCODING.items()},
@@ -371,9 +384,11 @@ def main() -> None:
     min_z_guard = float(tm_cfg.get("min_z_guardrail_m", 1.15))
     max_x_guard = float(tm_cfg.get("max_x_guardrail_m", 0.45))
     max_y_guard = float(tm_cfg.get("max_abs_y_guardrail_m", 0.90))
-    c_eff_margin = float((cfg.C_0 if cfg.C_0 is not None else cfg.C) + cfg.delta_H)
 
-    print(f"\n=== Running {args.exp} | controller={args.controller} | bridge={use_bridge} | duration={duration:.1f}s ===")
+    print(
+        f"\n=== Running {args.exp} | controller={args.controller} | uncertainty={cfg.cbf_uncertainty_mode} "
+        f"| bridge={use_bridge} | duration={duration:.1f}s ==="
+    )
     print(f"ROS telemetry publishing -> {'ON (hri_logger_node)' if publish_ros_topics else 'OFF (--no-ros-logs)'}")
     print(init_cue)
 
@@ -388,18 +403,36 @@ def main() -> None:
         enabled=publish_ros_topics,
     )
     pub.start(run_metadata)
+    init_ros_time = (
+        bridge.get_clock().now().nanoseconds * 1e-9 if use_bridge else t0_ros
+    )
+    pub.publish_event({
+        "time": 0.0,
+        "ros_time": float(init_ros_time),
+        "event_type": "EXPERIMENT_START",
+        "r_start": task_mgr.r_start,
+        "r_goal": task_mgr.r_goal,
+        "h_goal": task_mgr.h_goal,
+        "human_phase": task_mgr.human_phase,
+        "detail": args.controller,
+    })
 
     # --- 7. Main 500 Hz Control Loop ---
     try:
         while t < duration and not stop_event.is_set():
             loop_start = time.perf_counter()
+            ros_time = (
+                bridge.get_clock().now().nanoseconds * 1e-9
+                if use_bridge
+                else (t0_ros + t)
+            )
 
             # 7a. Read current human skeleton keypoints and nominal trajectory point
             obs_pos, obs_vel, obs_acc = bridge.getObstacles(elapsed=t)
             hand_pos = bridge.getKeypointPositions(task_mgr.human_arrival_kp_idx, elapsed=t)
             nom_q, nom_dq, nom_ddq = planner.getMotionLaw(ctrl.trajectory_time)
 
-            # 7b. Solve CBF-QP (optimal), ISO/TS 15066 velocity scaling (ssm), or unfiltered nominal baseline
+            # 7b. Solve CBF-QP (optimal), ISO 10218 velocity scaling (ssm / ssm_meas_vel), or unfiltered nominal baseline
             if args.controller == "nominal":
                 ctrl.set_ref_scaling(1.0)
                 empty = np.zeros((0, 3), dtype=float)
@@ -411,11 +444,23 @@ def main() -> None:
                     nominal_Dq=nom_dq,
                     nominal_DDq=nom_ddq,
                 )
-                d_true, h_true = _compute_true_clearance(
-                    out["q"], model, data, ctrl.frames_ids, obs_pos, c_eff_margin
+                # Unified capsule-kernel clearance evaluation (identical ruler as optimal & ssm)
+                clr = ctrl.evaluate_clearance_metrics(
+                    out["q"], out["dq"], out["ddq"], obs_pos, obs_vel, obs_acc
                 )
-            elif args.controller == "ssm":
-                # Filter out non-finite keypoints so velocity_scaling never computes NaN distances
+                h_true = float(clr["h_min"])
+                d_true = float(clr["d_min"])
+                d_true_min = float(clr["d_true_min"])
+                robust_margin = float(clr["robust_margin"])
+                tau_star = float(clr["tau_star"])
+                tau_branch_id = int(clr["tau_branch_id"])
+                vr_min = float(clr["vr_min"])
+                vh_min = float(clr["vh_min"])
+                ah_min = float(clr["ah_min"])
+                crit_seg_idx = int(clr["crit_seg_idx"])
+                crit_kp_idx = int(clr["crit_kp_idx"])
+            elif args.controller in ("ssm", "ssm_meas_vel"):
+                # Filter out non-finite positions so velocity_scaling & clearance diagnostics stay clean
                 if obs_pos is not None and obs_pos.size > 0:
                     valid_mask = np.all(np.isfinite(obs_pos), axis=1)
                     obs_p_ssm = obs_pos[valid_mask]
@@ -433,12 +478,17 @@ def main() -> None:
                     nominal_Dq=nom_dq,
                     nominal_DDq=nom_ddq,
                 )
-                d_true = float(out["d_min"])
                 h_true = float(out["h_min"])
-                if not math.isfinite(h_true) or abs(h_true) > 90.0:
-                    d_true, h_true = _compute_true_clearance(
-                        out["q"], model, data, ctrl.frames_ids, obs_pos, c_eff_margin
-                    )
+                d_true = float(out["d_min"])
+                d_true_min = float(out["d_true_min"])
+                robust_margin = float(out["robust_margin"])
+                tau_star = float(out["tau_star"])
+                tau_branch_id = int(out["tau_branch_id"])
+                vr_min = float(out["vr_min"])
+                vh_min = float(out["vh_min"])
+                ah_min = float(out["ah_min"])
+                crit_seg_idx = int(out["crit_seg_idx"])
+                crit_kp_idx = int(out["crit_kp_idx"])
             else:
                 out = ctrl.step(
                     obs_pos=obs_pos,
@@ -448,14 +498,24 @@ def main() -> None:
                     nominal_Dq=nom_dq,
                     nominal_DDq=nom_ddq,
                 )
-                d_true = float(out["d_min"])
                 h_true = float(out["h_min"])
+                d_true = float(out["d_min"])
+                d_true_min = float(out["d_true_min"])
+                robust_margin = float(out["robust_margin"])
+                tau_star = float(out["tau_star"])
+                tau_branch_id = int(out["tau_branch_id"])
+                vr_min = float(out["vr_min"])
+                vh_min = float(out["vh_min"])
+                ah_min = float(out["ah_min"])
+                crit_seg_idx = int(out["crit_seg_idx"])
+                crit_kp_idx = int(out["crit_kp_idx"])
 
-            # 7c. Dispatch command to robot/sim bridge and time QP execution
+            # 7c. Dispatch command to robot/sim bridge and measure full control-cycle latency
             q = out["q"]
             bridge.sendCommand(q)
             ee_pos = out["end_effector_pos"]
-            solve_ms = (time.perf_counter() - loop_start) * 1000.0
+            loop_total_ms = (time.perf_counter() - loop_start) * 1000.0
+            deadline_missed = 1.0 if loop_total_ms > (cfg.Tc * 1000.0) else 0.0
 
             # 7d. Warn once if tool0 approaches the static table/rail/column/operator envelope
             if (ee_pos[2] < min_z_guard or ee_pos[0] > max_x_guard or abs(ee_pos[1]) > max_y_guard) and not guardrail_warned:
@@ -469,6 +529,7 @@ def main() -> None:
             # 7e. Broadcast telemetry to standalone hri_logger_node (no local disk I/O)
             pub.publish_step(
                 t=t,
+                ros_time=ros_time,
                 cmd_q=q,
                 cmd_dq=out["dq"],
                 cmd_ddq=out["ddq"],
@@ -477,12 +538,26 @@ def main() -> None:
                 nom_ddq=nom_ddq,
                 h_min=h_true,
                 d_min=d_true,
+                d_true_min=d_true_min,
+                robust_margin=robust_margin,
+                tau_star=tau_star,
+                tau_branch_id=tau_branch_id,
                 trajectory_error=float(out["trajectory_error"]),
+                cart_traj_error=float(out["cart_traj_error"]),
+                max_tube_ratio=float(out["max_tube_ratio"]),
                 ee_pos=ee_pos,
                 ee_vel=out["end_effector_vel"],
-                vr_min=float(out.get("vr_min", 0.0)),
-                vh_min=float(out.get("vh_min", 0.0)),
+                vr_min=vr_min,
+                vh_min=vh_min,
+                ah_min=ah_min,
                 scaling=float(out["Dtrajectory_time"]),
+                cbf_active=float(out["cbf_active"]),
+                cbf_dual_max=float(out["cbf_dual_max"]),
+                crit_seg_idx=crit_seg_idx,
+                crit_kp_idx=crit_kp_idx,
+                qp_solve_ms=float(out["qp_solve_ms"]),
+                loop_total_ms=loop_total_ms,
+                deadline_missed=deadline_missed,
                 obs_pos=obs_pos,
                 status_str=str(out.get("unfeasible", "FEASIBLE")),
             )
@@ -500,7 +575,15 @@ def main() -> None:
                 h_min_step=h_true,
                 slack=out["slack"],
                 unfeasible_status=str(out.get("unfeasible", "FEASIBLE")),
+                d_true_min_step=d_true_min,
+                cbf_active_step=(bool(out["cbf_active"] > 0.5) if use_cbf else None),
+                max_tube_ratio_step=float(out["max_tube_ratio"]),
             )
+            for ev in task_mgr.last_events:
+                ev_row = dict(ev)
+                ev_row["time"] = float(t)
+                ev_row["ros_time"] = float(ros_time)
+                pub.publish_event(ev_row)
 
             if human_cue:
                 print(human_cue)

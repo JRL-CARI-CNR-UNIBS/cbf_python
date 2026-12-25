@@ -198,6 +198,16 @@ def populate_controller_config(
         cfg.robot_capsule_radius = float(data["robot_capsule_radius"])
     if "human_capsule_radius" in data:
         cfg.human_capsule_radius = float(data["human_capsule_radius"])
+    if "ssm_use_capsules" in data:
+        cfg.ssm_use_capsules = None if data["ssm_use_capsules"] is None else bool(data["ssm_use_capsules"])
+    if "ssm_margin" in data:
+        cfg.ssm_margin = None if data["ssm_margin"] is None else float(data["ssm_margin"])
+    if "ssm_human_max_speed" in data:
+        cfg.ssm_human_max_speed = float(data["ssm_human_max_speed"])
+    if "ssm_use_measured_velocity" in data:
+        cfg.ssm_use_measured_velocity = bool(data["ssm_use_measured_velocity"])
+    if "cbf_uncertainty_mode" in data:
+        cfg.cbf_uncertainty_mode = str(data["cbf_uncertainty_mode"])
 
     if "Dq_max" in data:
         cfg.Dq_max = np.array(data["Dq_max"], dtype=np.float64)

@@ -532,3 +532,179 @@ def test_controllers_execution_with_disturbance_rejection(model_wrapper):
     assert out_pid["ddq"].shape == (6,)
 
 
+def test_velocity_scaling_iso_10218_eq2_capsules_and_measured_vel(model_wrapper):
+    """Verify exact ISO 10218 Eq. (2) formula, capsule support, and measured human velocity."""
+    import pinocchio as pin
+    from cbf_python.controllers.velocity_scaling import (
+        _iso_10218_max_allowed_speed,
+        compute_velocity_scaling_for_human_proximity,
+    )
+
+    C = 0.25
+    Tr = 0.15
+    a_s = 2.5
+    v_h = 1.6
+
+    # At d = C + v_h * Tr, max permissible speed must be EXACTLY 0.0
+    assert np.isclose(_iso_10218_max_allowed_speed(C + v_h * Tr, C, Tr, a_s, v_h), 0.0, atol=1e-12)
+    # Below C, max permissible speed is 0.0
+    assert _iso_10218_max_allowed_speed(C - 0.05, C, Tr, a_s, v_h) == 0.0
+    # Verify exact analytical identity: S_h + S_r + S_s + C == d
+    d = 1.2
+    v_r = _iso_10218_max_allowed_speed(d, C, Tr, a_s, v_h)
+    assert v_r > 0.0
+    S_h = v_h * (Tr + v_r / a_s)
+    S_r = v_r * Tr
+    S_s = (v_r ** 2) / (2.0 * a_s)
+    assert np.isclose(S_h + S_r + S_s + C, d, atol=1e-9)
+
+    model = model_wrapper.model
+    data = model.createData()
+    dq = np.array([0.8, 0.0, 0.0, 0.0, 0.0, 0.0])
+    ddq = np.zeros(6)
+    pin.computeForwardKinematicsDerivatives(model, data, HOME, dq, ddq)
+    pin.updateFramePlacements(model, data)
+
+    f_elbow = model.getFrameId("ur10e_forearm_link")
+    f_tool = model.getFrameId("ur10e_tool0")
+    p_mid = 0.5 * (data.oMf[f_elbow].translation + data.oMf[f_tool].translation)
+    v_tool = pin.getFrameVelocity(model, data, f_tool, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED).linear
+    dir_approx = np.array([0.0, 1.0, 0.0])
+    if np.dot(v_tool, dir_approx) < 0:
+        dir_approx = -dir_approx
+
+    # Place human point close to segment midpoint (inside capsule threshold)
+    human_pt = p_mid + dir_approx * 0.10
+    segs = np.array([[0, 1]], dtype=np.int64)
+    sc_caps = compute_velocity_scaling_for_human_proximity(
+        model=model, data=data, q=HOME, dq=dq, ddq=ddq,
+        tool_frame_ids=[f_elbow, f_tool],
+        human_positions_world=[human_pt],
+        minimum_distance=C, reaction_time=Tr, max_deceleration=a_s, human_max_speed=v_h,
+        capsule_segments=segs, robot_capsule_radius=0.025, human_capsule_radius=0.025,
+    )
+    assert sc_caps == 0.0
+
+    # Measured human velocity = 0 allows higher scaling than worst-case 1.6 m/s
+    human_far = p_mid + dir_approx * 0.65
+    sc_iso = compute_velocity_scaling_for_human_proximity(
+        model=model, data=data, q=HOME, dq=dq, ddq=ddq,
+        tool_frame_ids=[f_elbow, f_tool],
+        human_positions_world=[human_far],
+        minimum_distance=0.20, reaction_time=Tr, max_deceleration=a_s, human_max_speed=1.6,
+        capsule_segments=segs, robot_capsule_radius=0.025, human_capsule_radius=0.025,
+        human_velocities_world=[np.zeros(3)], use_measured_human_velocity=False,
+    )
+    sc_meas = compute_velocity_scaling_for_human_proximity(
+        model=model, data=data, q=HOME, dq=dq, ddq=ddq,
+        tool_frame_ids=[f_elbow, f_tool],
+        human_positions_world=[human_far],
+        minimum_distance=0.20, reaction_time=Tr, max_deceleration=a_s, human_max_speed=1.6,
+        capsule_segments=segs, robot_capsule_radius=0.025, human_capsule_radius=0.025,
+        human_velocities_world=[np.zeros(3)], use_measured_human_velocity=True,
+    )
+    assert sc_meas >= sc_iso
+    assert 0.0 <= sc_iso <= 1.0
+    assert 0.0 <= sc_meas <= 1.0
+
+
+def test_controller_diagnostics_active_set_and_clearance_helper(model_wrapper):
+    """Verify diagnostic outputs, exact CBF active-set detection, and evaluate_clearance_metrics parity."""
+    cfg = ControllerConfig(
+        Tc=0.002,
+        C_0=0.10,
+        use_capsules=True,
+        robot_capsule_radius=0.025,
+        human_capsule_radius=0.025,
+        cbf_uncertainty_mode="dynamic",
+    )
+    cfg.lambda_pos = 2000.0
+    cfg.lambda_vel = 1.0
+    cfg.lambda_scaling = 20.0
+    cfg.lambda_acc = 1e-10
+    cfg.gamma = 5.0
+    ctrl = BCFOptimalController(model_wrapper=model_wrapper, cfg=cfg, useCbf=True, keypoint_to_log=-1)
+    ctrl.reset_state(HOME)
+
+    # 1. Far-away obstacle -> CBF constraint must NOT be active
+    far_pos = np.array([[5.0, 5.0, 5.0]])
+    zero_va = np.zeros((1, 3))
+    out_far = ctrl.step(
+        obs_pos=far_pos, obs_vel=zero_va, obs_acc=zero_va,
+        nominal_q=HOME, nominal_Dq=np.zeros(6), nominal_DDq=np.zeros(6),
+    )
+    for key in (
+        "d_true_min", "robust_margin", "tau_star", "tau_branch_id",
+        "ah_min", "crit_seg_idx", "crit_kp_idx",
+        "cbf_active", "cbf_dual_max", "qp_solve_ms",
+        "cart_traj_error", "max_tube_ratio", "deadline_missed",
+    ):
+        assert key in out_far
+    assert out_far["cbf_active"] == 0.0
+    assert out_far["cbf_dual_max"] == 0.0
+    assert out_far["qp_solve_ms"] >= 0.0
+    assert out_far["robust_margin"] > 0.0
+    assert out_far["tau_branch_id"] in (0, 1, 2, 3, 4)
+
+    # 2. Close approaching obstacle -> CBF constraint MUST bind (cbf_active == 1.0)
+    ctrl.reset_state(HOME)
+    import pinocchio as pin
+    data = model_wrapper.model.createData()
+    pin.framesForwardKinematics(model_wrapper.model, data, HOME)
+    p_tool = data.oMf[ctrl.tool_frame_id].translation
+    close_pos = np.array([p_tool + np.array([0.22, 0.0, 0.0])])
+    close_vel = np.array([[-0.8, 0.0, 0.0]])
+    close_acc = np.array([[0.0, 0.0, 0.0]])
+
+    out_close = ctrl.step(
+        obs_pos=close_pos, obs_vel=close_vel, obs_acc=close_acc,
+        nominal_q=HOME, nominal_Dq=np.zeros(6), nominal_DDq=np.zeros(6),
+    )
+    if out_close["unfeasible"] == "FEASIBLE":
+        assert out_close["cbf_active"] == 1.0
+        assert out_close["cbf_dual_max"] > 0.0
+
+    # 3. evaluate_clearance_metrics matches step() kernel calculation identically
+    ctrl.reset_state(HOME)
+    obs_p = np.array([[0.8, 0.2, 0.6], [1.2, -0.3, 0.8]])
+    obs_v = np.array([[-0.1, 0.0, 0.0], [0.0, 0.1, 0.0]])
+    obs_a = np.zeros((2, 3))
+    clr = ctrl.evaluate_clearance_metrics(ctrl.q, ctrl.dq, ctrl.ddq, obs_p, obs_v, obs_a)
+    out_cmp = ctrl.step(
+        obs_pos=obs_p, obs_vel=obs_v, obs_acc=obs_a,
+        nominal_q=HOME, nominal_Dq=np.zeros(6), nominal_DDq=np.zeros(6),
+    )
+    assert np.isclose(clr["h_min"], out_cmp["h_min"], atol=1e-9)
+    assert np.isclose(clr["d_true_min"], out_cmp["d_true_min"], atol=1e-9)
+    assert np.isclose(clr["robust_margin"], out_cmp["robust_margin"], atol=1e-9)
+    assert clr["tau_branch_id"] == out_cmp["tau_branch_id"]
+
+
+def test_hri_config_and_logger_schemas():
+    """Verify new SSM/ablation flags load from YAML and logger headers match payload widths."""
+    from cbf_python.utils.config_loader import load_yaml, populate_controller_config
+    from cbf_python.utils.hri_data_logger import (
+        EVENT_CSV_HEADER,
+        cbf_results_header,
+        ctrl_status_header,
+        human_positions_header,
+    )
+    from cbf_python.utils.waypoint_task_manager import EPISODE_CSV_HEADER
+
+    prog = load_yaml("hri_validation_program.yaml")
+    cfg = ControllerConfig()
+    populate_controller_config(cfg, prog["controller"])
+    assert cfg.ssm_use_capsules is True
+    assert cfg.ssm_margin is None
+    assert cfg.cbf_uncertainty_mode == "dynamic"
+    assert cfg.effective_ssm_margin > cfg.C_0
+    assert np.isclose(cfg.effective_ssm_margin, cfg.C_0 + cfg.static_robust_margin)
+
+    assert len(cbf_results_header()) == 28
+    assert len(human_positions_header(20)) == 2 + 3 * 20
+    assert len(ctrl_status_header()) == 3
+    assert len(EVENT_CSV_HEADER) == 8
+    assert "d_true_min_m" in EPISODE_CSV_HEADER
+    assert "max_tube_ratio" in EPISODE_CSV_HEADER
+
+

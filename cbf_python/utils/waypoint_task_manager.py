@@ -77,8 +77,10 @@ EPISODE_CSV_HEADER = [
     "T_actual_s",
     "time_ratio",
     "h_min_m",
+    "d_true_min_m",
     "min_scaling",
     "max_eps_rad",
+    "max_tube_ratio",
     "cbf_active_pct",
     "unfeasible_steps",
     "outcome",
@@ -349,10 +351,13 @@ class WaypointTaskManager:
         # Per-episode KPI accumulators
         self.episode_id = 0
         self.episodes: List[Dict[str, Any]] = []
+        self.last_events: List[Dict[str, Any]] = []
         self._ep_elapsed_s = 0.0
         self._ep_h_min = math.inf
+        self._ep_d_true_min = math.inf
         self._ep_min_scaling = 1.0
         self._ep_max_eps = 0.0
+        self._ep_max_tube_ratio = 0.0
         self._ep_cbf_steps = 0
         self._ep_total_steps = 0
         self._ep_unfeasible_steps = 0
@@ -537,8 +542,10 @@ class WaypointTaskManager:
     def _reset_episode_accumulators(self) -> None:
         self._ep_elapsed_s = 0.0
         self._ep_h_min = math.inf
+        self._ep_d_true_min = math.inf
         self._ep_min_scaling = 1.0
         self._ep_max_eps = 0.0
+        self._ep_max_tube_ratio = 0.0
         self._ep_cbf_steps = 0
         self._ep_total_steps = 0
         self._ep_unfeasible_steps = 0
@@ -549,6 +556,7 @@ class WaypointTaskManager:
         self.episode_id += 1
         cbf_pct = (100.0 * self._ep_cbf_steps / self._ep_total_steps) if self._ep_total_steps > 0 else 0.0
         h_min_val = self._ep_h_min if math.isfinite(self._ep_h_min) else 999.0
+        d_true_min_val = self._ep_d_true_min if math.isfinite(self._ep_d_true_min) else 999.0
         row = {
             "episode_id": self.episode_id,
             "experiment": self.experiment_name,
@@ -560,8 +568,10 @@ class WaypointTaskManager:
             "T_actual_s": round(self._ep_elapsed_s, 4),
             "time_ratio": round(self._ep_elapsed_s / max(self.T_nom, 1e-6), 4),
             "h_min_m": round(h_min_val, 4),
+            "d_true_min_m": round(d_true_min_val, 4),
             "min_scaling": round(self._ep_min_scaling, 4),
             "max_eps_rad": round(self._ep_max_eps, 5),
+            "max_tube_ratio": round(self._ep_max_tube_ratio, 4),
             "cbf_active_pct": round(cbf_pct, 2),
             "unfeasible_steps": int(self._ep_unfeasible_steps),
             "outcome": outcome,
@@ -583,20 +593,33 @@ class WaypointTaskManager:
         slack: np.ndarray,
         unfeasible_status: str,
         human_hand_pos: Optional[np.ndarray] = None,
+        d_true_min_step: Optional[float] = None,
+        cbf_active_step: Optional[bool] = None,
+        max_tube_ratio_step: Optional[float] = None,
     ) -> Tuple[bool, Optional[str], Optional[Dict[str, Any]]]:
         """Update episode metrics, human arrival, and robot segment completion.
 
         Returns (robot_switched, human_cue_msg, completed_episode_row).
+        Structured discrete events emitted during this step are stored in self.last_events.
         """
+        self.last_events = []
+
         # Accumulate per-step safety and performance statistics
         self._ep_elapsed_s += dt
         self._ep_total_steps += 1
         if math.isfinite(h_min_step):
             self._ep_h_min = min(self._ep_h_min, float(h_min_step))
+        if d_true_min_step is not None and math.isfinite(d_true_min_step):
+            self._ep_d_true_min = min(self._ep_d_true_min, float(d_true_min_step))
         self._ep_min_scaling = min(self._ep_min_scaling, float(scaling))
         eps_norm = float(np.linalg.norm(slack)) if slack is not None else 0.0
         self._ep_max_eps = max(self._ep_max_eps, eps_norm)
-        if scaling < 0.98 or eps_norm > 1e-4:
+        if max_tube_ratio_step is not None and math.isfinite(max_tube_ratio_step):
+            self._ep_max_tube_ratio = max(self._ep_max_tube_ratio, float(max_tube_ratio_step))
+        if cbf_active_step is not None:
+            if bool(cbf_active_step):
+                self._ep_cbf_steps += 1
+        elif scaling < 0.98 or eps_norm > 1e-4:
             self._ep_cbf_steps += 1
         if unfeasible_status != "FEASIBLE":
             self._ep_unfeasible_steps += 1
@@ -613,6 +636,14 @@ class WaypointTaskManager:
                 self._last_hand_pos = None
                 self.h_goal = str(self.exp_cfg.get("human_redirect", "P3"))
                 human_cue = f"[REDIRECTION TRIGGER y={ee_pos[1]:+.2f}m] " + self.format_human_cue()
+                self.last_events.append({
+                    "event_type": "REDIRECTION_TRIGGER",
+                    "r_start": self.r_start,
+                    "r_goal": self.r_goal,
+                    "h_goal": self.h_goal,
+                    "human_phase": self.human_phase,
+                    "detail": f"y={ee_pos[1]:+.3f}",
+                })
 
         # 2. Automatic human REACH -> RETREAT -> next REACH cycle from live/replayed keypoints
         valid_mask = (
@@ -657,6 +688,14 @@ class WaypointTaskManager:
                     self._last_hand_pos = None
                     self.human_phase = "RETREAT"
                     human_cue = self.format_retreat_cue()
+                    self.last_events.append({
+                        "event_type": "HUMAN_RETREAT_CUE",
+                        "r_start": self.r_start,
+                        "r_goal": self.r_goal,
+                        "h_goal": self.h_goal,
+                        "human_phase": self.human_phase,
+                        "detail": "",
+                    })
             else:
                 self._human_dwell_s = 0.0
         else:
@@ -672,6 +711,14 @@ class WaypointTaskManager:
                     self._human_dwell_s = 0.0
                     self.human_phase = "REACH"
                     human_cue = self._advance_human_target()
+                    self.last_events.append({
+                        "event_type": "HUMAN_REACH_CUE",
+                        "r_start": self.r_start,
+                        "r_goal": self.r_goal,
+                        "h_goal": self.h_goal,
+                        "human_phase": self.human_phase,
+                        "detail": "",
+                    })
             else:
                 self._retreat_dwell_s = 0.0
 
@@ -709,6 +756,14 @@ class WaypointTaskManager:
             completed_row = self._finalize_episode(outcome)
             self._advance_robot_target(q)
             self._reset_episode_accumulators()
+            self.last_events.append({
+                "event_type": "ROBOT_SWITCH",
+                "r_start": self.r_start,
+                "r_goal": self.r_goal,
+                "h_goal": self.h_goal,
+                "human_phase": self.human_phase,
+                "detail": outcome,
+            })
             return True, human_cue, completed_row
 
         return False, human_cue, None

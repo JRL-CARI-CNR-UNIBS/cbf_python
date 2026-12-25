@@ -15,15 +15,16 @@ How it works
   across consecutive experiment runs without restarting this node.
 - When `test_start=True` arrives, creates a timestamped directory under
   `--output-dir` (`<exp>_<controller>_<mode>_<YYYYMMDD_HHMMSS>/`), saves
-  `run_metadata.yaml`, and opens 7 CSV files:
+  `run_metadata.yaml`, and opens 8 CSV files:
     1. `joint_states_<ts>.csv`: real `/joint_states` mapped by joint name,
        timestamped with `msg.header.stamp` and finite-difference acceleration.
-    2. `reference_trajectory_<ts>.csv`: nominal planner reference (`joint_target`).
-    3. `commanded_joints_<ts>.csv`: CBF-filtered command (`joint_command`).
-    4. `cbf_results_<ts>.csv`: barrier margins, EE pose/vel, scaling (`cbf_output`).
+    2. `reference_trajectory_<ts>.csv`: nominal planner reference (`joint_target`, synced `ros_time`).
+    3. `commanded_joints_<ts>.csv`: CBF-filtered command (`joint_command`, synced `ros_time`).
+    4. `cbf_results_<ts>.csv`: barrier margins, dynamic uncertainty, tau*, active set, timing (`cbf_output`).
     5. `human_positions_<ts>.csv`: 3D human keypoints (`human_pos_keypoints`).
     6. `ctrl_status_<ts>.csv`: numeric feasibility status (`controller_status`).
     7. `episodes_summary_<ts>.csv`: per-episode KPIs (`hri_episode_summary`).
+    8. `events_<ts>.csv`: discrete cue/retreat/redirection event markers (`hri_event`).
 - When `test_start=False` arrives (or on Ctrl+C), flushes and closes all CSVs.
 
 How to use it
@@ -57,6 +58,7 @@ from std_msgs.msg import Bool, Float64MultiArray, String
 import yaml
 
 from cbf_python.utils.hri_data_logger import (
+    EVENT_CSV_HEADER,
     STATUS_ENCODING,
     cbf_results_header,
     commanded_joints_header,
@@ -95,6 +97,7 @@ class HriLoggerNode(Node):
         self._files: Dict[str, Any] = {}
         self._writers: Dict[str, Any] = {}
         self._ep_writer: Optional[csv.DictWriter] = None
+        self._event_writer: Optional[csv.DictWriter] = None
 
         # Previous velocity & timestamp for computing joint_states finite-diff acceleration
         self._prev_js_vel: Optional[List[float]] = None
@@ -141,6 +144,7 @@ class HriLoggerNode(Node):
         self.create_subscription(Float64MultiArray, "human_pos_keypoints", self._on_human_pos, qos_stream)
         self.create_subscription(Float64MultiArray, "controller_status", self._on_ctrl_status, qos_stream)
         self.create_subscription(String, "hri_episode_summary", self._on_episode_summary, qos_ep)
+        self.create_subscription(String, "hri_event", self._on_event, qos_ep)
 
         self.get_logger().info(
             f"HriLoggerNode ready. Output root: {self.output_dir} (waiting for test_start=True)"
@@ -201,10 +205,16 @@ class HriLoggerNode(Node):
         self._ep_writer.writeheader()
         self._files["episodes_summary"] = ep_f
 
+        # Open the 8th CSV for discrete experiment event markers
+        ev_f = open(run_dir / f"events_{ts_file}.csv", "w", newline="", encoding="utf-8")
+        self._event_writer = csv.DictWriter(ev_f, fieldnames=EVENT_CSV_HEADER)
+        self._event_writer.writeheader()
+        self._files["events"] = ev_f
+
         # Reset finite-difference history and row counters for the new recording
         self._prev_js_vel = None
         self._prev_js_t = None
-        self._msg_counts = {k: 0 for k in list(schemas.keys()) + ["episodes_summary"]}
+        self._msg_counts = {k: 0 for k in list(schemas.keys()) + ["episodes_summary", "events"]}
         self._active = True
         self.get_logger().info(f"Recording started -> {run_dir}")
 
@@ -227,6 +237,7 @@ class HriLoggerNode(Node):
         self._files.clear()
         self._writers.clear()
         self._ep_writer = None
+        self._event_writer = None
         if self._run_dir is not None:
             self.get_logger().info(f"Recording stopped ({self._run_dir}) | rows={self._msg_counts}")
             self._run_dir = None
@@ -350,6 +361,19 @@ class HriLoggerNode(Node):
             filtered = {k: row.get(k, "") for k in EPISODE_CSV_HEADER}
             self._ep_writer.writerow(filtered)
             self._msg_counts["episodes_summary"] += 1
+
+    def _on_event(self, msg: String) -> None:
+        """Append a discrete experiment event marker row to events CSV."""
+        try:
+            row = json.loads(msg.data)
+        except Exception:
+            return
+        with self._lock:
+            if not self._active or self._event_writer is None:
+                return
+            filtered = {k: row.get(k, "") for k in EVENT_CSV_HEADER}
+            self._event_writer.writerow(filtered)
+            self._msg_counts["events"] += 1
 
 
 def main() -> None:

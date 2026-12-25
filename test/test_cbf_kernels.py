@@ -6,10 +6,12 @@ import pytest
 
 from cbf_python.controllers.kernels.ssm_cbf_acc import (
     dmin_and_jacobian_numba,
+    dmin_jacobian_and_tau_numba,
     jacobian_psi_times_fg_fast_numba,
     compute_h_and_lie_numba,
     compute_h_lie_and_grad_numba,
     compute_h_and_constraints_numba,
+    compute_h_and_constraints_full_numba,
     segment_to_segment_distance,
 )
 from cbf_python.controllers.kernels.numba_kernels import (
@@ -310,6 +312,98 @@ def test_relative_degree_restoration_at_causality_lower_bound():
 
     assert_allclose(np.linalg.norm(Lg_0), 0.0)
     assert_allclose(np.linalg.norm(Lg_tc), tc)  # Exactly equals dt along unit line of sight!
+
+
+def test_dmin_tau_star_branch_ids():
+    """Verify dmin_jacobian_and_tau_numba identifies all 5 minimizer branches correctly."""
+    tr = 0.15
+    a_max = 2.5
+    atol = 1e-12
+    tc = 0.002
+
+    # Branch 0 (t0 = tc): monotonically increasing separation (v_r > v_h, a_h < 0)
+    _, _, tau0, bid0 = dmin_jacobian_and_tau_numba(1.0, 0.5, -0.5, -0.5, tr, a_max, atol, tc=tc)
+    assert bid0 == 0
+    assert_allclose(tau0, tc, atol=1e-9)
+
+    # Branch 1 (tau1 in (tc, Tr)): v_r >= 0, closing initially then human reverses
+    # v_diff = -0.3, a_h = -5.0 -> tau1 = 0.06 in [0.002, 0.15], ddot = +5.0 > 0 (minimum)
+    _, _, tau1, bid1 = dmin_jacobian_and_tau_numba(1.0, 0.0, 0.3, -5.0, tr, a_max, atol, tc=tc)
+    assert bid1 == 1
+    assert_allclose(tau1, 0.06, atol=1e-9)
+
+    # Branch 2 (t2 = Tr): v_r >= 0, monotonically decreasing separation over [tc, Tr]
+    _, _, tau2, bid2 = dmin_jacobian_and_tau_numba(1.0, 0.2, 0.8, 0.0, tr, a_max, atol, tc=tc)
+    assert bid2 == 2
+    assert_allclose(tau2, tr, atol=1e-9)
+
+    # Branch 3 (tau2 in (Tr, Tf)): v_r < 0, human stationary, robot brakes to stop at Tf = 0.15 + 0.5/2.5 = 0.35
+    # v_diff = -0.5, a_h = 0.0 -> tau2 = (-0.5 - 2.5*0.15)/(-2.5) = 0.35 = Tf (so use v_h = -0.1 so min occurs before Tf)
+    # With v_r = -0.5, v_h = -0.1, a_h = 0.0: v_diff = -0.4 -> tau2 = (-0.4 - 0.375)/(-2.5) = 0.31 in (0.15, 0.35)
+    _, _, tau3, bid3 = dmin_jacobian_and_tau_numba(1.0, -0.5, -0.1, 0.0, tr, a_max, atol, tc=tc)
+    assert bid3 == 3
+    assert_allclose(tau3, 0.31, atol=1e-9)
+
+    # Branch 4 (t4 = Tf): v_r < 0, human approaches at constant positive speed (ISO 10218 Eq. 2 case)
+    # Tf = 0.15 + 0.5/2.5 = 0.35
+    _, _, tau4, bid4 = dmin_jacobian_and_tau_numba(1.0, -0.5, 1.0, 0.0, tr, a_max, atol, tc=tc)
+    assert bid4 == 4
+    assert_allclose(tau4, 0.35, atol=1e-9)
+
+
+def test_constraint_uncertainty_ablation_modes():
+    """Verify dynamic (0), none (1), and static (2) modes in compute_h_and_constraints_full_numba."""
+    nq = 6
+    p_r = np.array([0.8, 0.1, 0.5])
+    p_h = np.array([1.0, 0.2, 0.4])
+    v_r = np.array([-0.2, 0.0, 0.1])
+    v_obs = np.array([0.1, -0.05, 0.0])
+    obs_acc = np.array([0.05, 0.0, 0.0])
+    Tr, a_s, C, atol = 0.15, 2.5, 0.10, 1e-12
+    gamma = 5.0
+    tc = 0.002
+    sigma_psi = np.array([0.015, 0.0, 0.045, 0.20])
+    beta = 2.326
+    static_margin = 0.095
+
+    np.random.seed(7)
+    Jlin = np.random.randn(3, nq)
+    dJlin = np.random.randn(3, nq)
+    dq = np.random.randn(nq)
+
+    h_dyn, _, b_dyn, _, _, _, m_dyn, tau_dyn, bid_dyn, ah_dyn = compute_h_and_constraints_full_numba(
+        p_r, p_h, v_r, v_obs, Tr, a_s, C, obs_acc, atol, Jlin, dJlin, dq, gamma, True,
+        delta_H=static_margin, tc=tc, sigma_psi=sigma_psi, beta=beta, uncertainty_mode_id=0,
+    )
+    h_none, _, b_none, _, _, _, m_none, tau_none, bid_none, ah_none = compute_h_and_constraints_full_numba(
+        p_r, p_h, v_r, v_obs, Tr, a_s, C, obs_acc, atol, Jlin, dJlin, dq, gamma, True,
+        delta_H=static_margin, tc=tc, sigma_psi=sigma_psi, beta=beta, uncertainty_mode_id=1,
+    )
+    h_stat, _, b_stat, _, _, _, m_stat, tau_stat, bid_stat, ah_stat = compute_h_and_constraints_full_numba(
+        p_r, p_h, v_r, v_obs, Tr, a_s, C, obs_acc, atol, Jlin, dJlin, dq, gamma, True,
+        delta_H=static_margin, tc=tc, sigma_psi=sigma_psi, beta=beta, uncertainty_mode_id=2,
+    )
+
+    assert_allclose(h_dyn, h_none)
+    assert_allclose(h_dyn, h_stat)
+    assert_allclose(tau_dyn, tau_none)
+    assert bid_dyn == bid_none == bid_stat
+    assert_allclose(ah_dyn, ah_none)
+    assert_allclose(ah_dyn, ah_stat)
+
+    assert m_none == 0.0
+    assert_allclose(m_stat, static_margin)
+    assert m_dyn > 0.0
+    assert_allclose(b_dyn - b_none, gamma * m_dyn, rtol=RTOL, atol=ATOL)
+    assert_allclose(b_stat - b_none, gamma * static_margin, rtol=RTOL, atol=ATOL)
+
+    # Even with HAS_CBF=False, dynamic robust_margin must still be computed for telemetry
+    _, _, b_off, _, _, _, m_off, _, _, _ = compute_h_and_constraints_full_numba(
+        p_r, p_h, v_r, v_obs, Tr, a_s, C, obs_acc, atol, Jlin, dJlin, dq, gamma, False,
+        delta_H=static_margin, tc=tc, sigma_psi=sigma_psi, beta=beta, uncertainty_mode_id=0,
+    )
+    assert b_off == 0.0
+    assert_allclose(m_off, m_dyn, rtol=RTOL, atol=ATOL)
 
 
 

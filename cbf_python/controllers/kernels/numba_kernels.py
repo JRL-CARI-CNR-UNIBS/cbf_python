@@ -27,6 +27,7 @@ import numpy as np
 from numba import njit
 
 from cbf_python.controllers.kernels.ssm_cbf_acc import (
+    compute_h_and_constraints_full_numba,
     compute_h_and_constraints_numba,
     segment_to_segment_distance,
 )
@@ -241,7 +242,7 @@ def fill_acc_rows(A, c, row, nq, DDq_max):
 
 
 @njit(cache=True, fastmath=True)
-def append_cbf_rows_loop(
+def append_cbf_rows_loop_diag(
     A, c, row,
     frames_p, frames_vlin,  # (nF, 3), (nF, 3)
     obs_p, obs_v, obs_a,    # (nO, 3)
@@ -254,24 +255,29 @@ def append_cbf_rows_loop(
     capsule_segments=np.empty((0, 2), dtype=np.int64),
     r_robot=0.0,
     r_human=0.0,
+    uncertainty_mode_id=0,
 ):
     """
     Iterate over monitored robot kinematic frames or cylindrical capsules and obstacles to assemble CBFs.
 
-    Evaluates pairwise separation barriers and writes inequality rows:
-        Lie_g_h * Jlin * ddq >= bound
-    where:
-        bound = - Lie_g_h * dJlin * dq - Lie_f_h - gamma * (h - beta * sigma_eff)
+    Skips obstacle keypoints with non-finite positions and sanitizes non-finite velocity/acceleration
+    entries to 0.0 locally. Returns a 15-tuple including full critical-pair diagnostics.
     """
     hmin = 1e9
     htest = 1e9
     dmin = 1e9
     dtest = 1e9
-    i_h = 0
-    i_d = 0
+    i_h = -1
+    i_d = -1
 
     vr_min = 0.0
     vh_min = 0.0
+    ah_min = 0.0
+    robust_margin_min = 0.0
+    tau_star_min = 0.0
+    branch_id_min = -1
+    crit_seg_idx = -1
+    crit_kp_idx = -1
 
     nO = obs_p.shape[0]
     nq = dq.size
@@ -290,8 +296,16 @@ def append_cbf_rows_loop(
             seg_len = np.sqrt(np.dot(d_seg, d_seg))
             for o in range(nO):
                 op = obs_p[o]
-                ov = obs_v[o]
-                oa = obs_a[o]
+                if not (np.isfinite(op[0]) and np.isfinite(op[1]) and np.isfinite(op[2])):
+                    continue
+
+                ov_raw = obs_v[o]
+                oa_raw = obs_a[o]
+                ov = np.empty(3, dtype=np.float64)
+                oa = np.empty(3, dtype=np.float64)
+                for k_ax in range(3):
+                    ov[k_ax] = ov_raw[k_ax] if np.isfinite(ov_raw[k_ax]) else 0.0
+                    oa[k_ax] = oa_raw[k_ax] if np.isfinite(oa_raw[k_ax]) else 0.0
 
                 # Volumetric segment-to-point capsule distance
                 d_surf, c1, c2, p_r_surf, p_h_surf, s_star, t_star = segment_to_segment_distance(
@@ -311,24 +325,36 @@ def append_cbf_rows_loop(
                     e_axis = d_seg * inv_len
                     dv_link_over_L = (frames_vlin[f2] - frames_vlin[f1]) * inv_len
 
-                h, row_vec, bound, d, vr, vh = compute_h_and_constraints_numba(
+                h, row_vec, bound, d, vr, vh, robust_margin, tau_star, branch_id, ah = compute_h_and_constraints_full_numba(
                     c1, c2, vlin_star, ov, Tr, a_s, C, oa, atol,
                     Jlin_star, dJlin_star, dq, gamma, HAS_CBF, delta_H, tc,
-                    sigma_psi, beta, r_total, e_axis, dv_link_over_L
+                    sigma_psi, beta, r_total, e_axis, dv_link_over_L, uncertainty_mode_id
                 )
 
                 if keypoint_to_log >= 0:
                     if o == min(keypoint_to_log, nO - 1) and s == nSeg - 1:
                         vr_min = vr
                         vh_min = vh
+                        ah_min = ah
                         dmin = d
                         hmin = h
+                        robust_margin_min = robust_margin
+                        tau_star_min = tau_star
+                        branch_id_min = branch_id
+                        crit_seg_idx = s
+                        crit_kp_idx = o
                 else:
                     if h < hmin:
                         vr_min = vr
                         vh_min = vh
+                        ah_min = ah
                         dmin = d
                         hmin = h
+                        robust_margin_min = robust_margin
+                        tau_star_min = tau_star
+                        branch_id_min = branch_id
+                        crit_seg_idx = s
+                        crit_kp_idx = o
 
                 if d < dtest:
                     dtest = d
@@ -353,11 +379,21 @@ def append_cbf_rows_loop(
             dJlin = dJlins[f]
             for o in range(nO):
                 op = obs_p[o]
-                ov = obs_v[o]
-                oa = obs_a[o]
-                h, row_vec, bound, d, vr, vh = compute_h_and_constraints_numba(
+                if not (np.isfinite(op[0]) and np.isfinite(op[1]) and np.isfinite(op[2])):
+                    continue
+
+                ov_raw = obs_v[o]
+                oa_raw = obs_a[o]
+                ov = np.empty(3, dtype=np.float64)
+                oa = np.empty(3, dtype=np.float64)
+                for k_ax in range(3):
+                    ov[k_ax] = ov_raw[k_ax] if np.isfinite(ov_raw[k_ax]) else 0.0
+                    oa[k_ax] = oa_raw[k_ax] if np.isfinite(oa_raw[k_ax]) else 0.0
+
+                zero3 = np.zeros(3, dtype=np.float64)
+                h, row_vec, bound, d, vr, vh, robust_margin, tau_star, branch_id, ah = compute_h_and_constraints_full_numba(
                     p_bt, op, vlin, ov, Tr, a_s, C, oa, atol, Jlin, dJlin, dq, gamma, HAS_CBF, delta_H, tc,
-                    sigma_psi, beta
+                    sigma_psi, beta, 0.0, zero3, zero3, uncertainty_mode_id
                 )
 
                 # Logging keypoint selection
@@ -365,14 +401,26 @@ def append_cbf_rows_loop(
                     if o == min(keypoint_to_log, nO - 1) and f == frames_p.shape[0] - 1:
                         vr_min = vr
                         vh_min = vh
+                        ah_min = ah
                         dmin = d
                         hmin = h
+                        robust_margin_min = robust_margin
+                        tau_star_min = tau_star
+                        branch_id_min = branch_id
+                        crit_seg_idx = f
+                        crit_kp_idx = o
                 else:
                     if h < hmin:
                         vr_min = vr
                         vh_min = vh
+                        ah_min = ah
                         dmin = d
                         hmin = h
+                        robust_margin_min = robust_margin
+                        tau_star_min = tau_star
+                        branch_id_min = branch_id
+                        crit_seg_idx = f
+                        crit_kp_idx = o
 
                 if d < dtest:
                     dtest = d
@@ -389,7 +437,34 @@ def append_cbf_rows_loop(
                     c[row] = bound
                     row += 1
 
-    return row, hmin, dmin, vr_min, vh_min, htest, dtest, i_h, i_d
+    return (
+        row, hmin, dmin, vr_min, vh_min, htest, dtest, i_h, i_d,
+        robust_margin_min, tau_star_min, branch_id_min, ah_min, crit_seg_idx, crit_kp_idx,
+    )
+
+
+@njit(cache=True, fastmath=True)
+def append_cbf_rows_loop(
+    A, c, row,
+    frames_p, frames_vlin,  # (nF, 3), (nF, 3)
+    obs_p, obs_v, obs_a,    # (nO, 3)
+    Jlins, dJlins, dq,      # (nF, 3, nq)
+    Tr, a_s, C, gamma, atol, HAS_CBF, keypoint_to_log,
+    delta_H=0.0,
+    tc=0.0,
+    sigma_psi=np.zeros(4, dtype=np.float64),
+    beta=2.326,
+    capsule_segments=np.empty((0, 2), dtype=np.int64),
+    r_robot=0.0,
+    r_human=0.0,
+):
+    """Backward-compatible wrapper returning the original 9-tuple."""
+    res = append_cbf_rows_loop_diag(
+        A, c, row, frames_p, frames_vlin, obs_p, obs_v, obs_a, Jlins, dJlins, dq,
+        Tr, a_s, C, gamma, atol, HAS_CBF, keypoint_to_log,
+        delta_H, tc, sigma_psi, beta, capsule_segments, r_robot, r_human, 0
+    )
+    return res[0], res[1], res[2], res[3], res[4], res[5], res[6], res[7], res[8]
 
 
 # Convenient alias
@@ -455,7 +530,7 @@ def assemble_objective_parts_inplace(
 # 4) High-Level: In-Place QP Matrix Assembly
 # ------------------------------------------------------------
 @njit(cache=True, fastmath=True)
-def assemble_qp_inplace(
+def assemble_qp_inplace_diag(
     P2, b_pos, b_vel, b_scaling,
     A, c,
     FreePos, ForcedPos, FreeVel, ForcedVel,
@@ -472,9 +547,11 @@ def assemble_qp_inplace(
     capsule_segments=np.empty((0, 2), dtype=np.int64),
     r_robot=0.0,
     r_human=0.0,
+    uncertainty_mode_id=0,
 ):
     """
-    Zero out QP matrices and populate all constraints and objective components in-place.
+    Zero out QP matrices, populate all constraints and objective components in-place,
+    and return the full 15-tuple including critical-pair diagnostics.
     """
     nq = q.size
     for i in range(A.shape[0]):
@@ -496,26 +573,73 @@ def assemble_qp_inplace(
     row = fill_acc_rows(A, c, row, nq, DDq_max)
 
     if frames_p.size != 0 and obs_p.size != 0:
-        row, hmin, dmin, vr_min, vh_min, htest, dtest, i_h, i_d = append_cbf_rows_loop(
+        (
+            row, hmin, dmin, vr_min, vh_min, htest, dtest, i_h, i_d,
+            robust_margin_min, tau_star_min, branch_id_min, ah_min, crit_seg_idx, crit_kp_idx,
+        ) = append_cbf_rows_loop_diag(
             A, c, row, frames_p, frames_vlin, obs_p, obs_v, obs_a, Jlins, dJlins, dq, Tr, a_s, C, gamma, atol, HAS_CBF,
             keypoint_to_log, delta_H, tc=Tc,
             sigma_psi=sigma_psi, beta=beta,
             capsule_segments=capsule_segments, r_robot=r_robot, r_human=r_human,
+            uncertainty_mode_id=uncertainty_mode_id,
         )
     else:
         hmin = 1e9
         dmin = 1e9
-        vr_min = 1e9
-        vh_min = 1e9
+        vr_min = 0.0
+        vh_min = 0.0
         htest = 1e9
         dtest = 1e9
-        i_h = 0
-        i_d = 0
-        i_h = 0
-        i_d = 0
+        i_h = -1
+        i_d = -1
+        robust_margin_min = 0.0
+        tau_star_min = 0.0
+        branch_id_min = -1
+        ah_min = 0.0
+        crit_seg_idx = -1
+        crit_kp_idx = -1
 
     assemble_objective_parts_inplace(P2, b_pos, b_vel, b_scaling, q, dq, nominal_q, nominal_Dq, Dtraj, Tc, ref_scaling)
-    return row, hmin, dmin, vr_min, vh_min, htest, dtest, i_h, i_d
+    return (
+        row, hmin, dmin, vr_min, vh_min, htest, dtest, i_h, i_d,
+        robust_margin_min, tau_star_min, branch_id_min, ah_min, crit_seg_idx, crit_kp_idx,
+    )
+
+
+@njit(cache=True, fastmath=True)
+def assemble_qp_inplace(
+    P2, b_pos, b_vel, b_scaling,
+    A, c,
+    FreePos, ForcedPos, FreeVel, ForcedVel,
+    q, dq,
+    nominal_q, nominal_Dq,
+    Dtraj, Tc,
+    q_min, q_max,
+    Dq_max, DDq_max, delta_q_max,
+    frames_p, frames_vlin, Jlins, dJlins, obs_p, obs_v, obs_a,
+    Tr, a_s, C, gamma, DDtraj_max, atol, ref_scaling, HAS_CBF, keypoint_to_log,
+    delta_H=0.0,
+    sigma_psi=np.zeros(4, dtype=np.float64),
+    beta=2.326,
+    capsule_segments=np.empty((0, 2), dtype=np.int64),
+    r_robot=0.0,
+    r_human=0.0,
+):
+    """Backward-compatible wrapper returning the original 9-tuple."""
+    res = assemble_qp_inplace_diag(
+        P2, b_pos, b_vel, b_scaling,
+        A, c,
+        FreePos, ForcedPos, FreeVel, ForcedVel,
+        q, dq,
+        nominal_q, nominal_Dq,
+        Dtraj, Tc,
+        q_min, q_max,
+        Dq_max, DDq_max, delta_q_max,
+        frames_p, frames_vlin, Jlins, dJlins, obs_p, obs_v, obs_a,
+        Tr, a_s, C, gamma, DDtraj_max, atol, ref_scaling, HAS_CBF, keypoint_to_log,
+        delta_H, sigma_psi, beta, capsule_segments, r_robot, r_human, 0,
+    )
+    return res[0], res[1], res[2], res[3], res[4], res[5], res[6], res[7], res[8]
 
 
 # Convenient alias

@@ -64,6 +64,16 @@ controller:
   robot_capsule_radius: 0.025
   human_capsule_radius: 0.025
 
+  # --- SSM baseline & CBF uncertainty ablation flags ---
+  # ssm_use_capsules: true aligns SSM geometry with the CBF capsule chain (null inherits use_capsules)
+  ssm_use_capsules: true
+  # ssm_margin: null uses constant worst-case C_0 + beta * sigma_eff(T_f_bar), or set an explicit float [m]
+  ssm_margin: null
+  ssm_human_max_speed: 1.6
+  ssm_use_measured_velocity: false
+  # cbf_uncertainty_mode: "dynamic" (Eq. 26-27), "none" (beta=0 ablation), or "static" (constant worst-case margin)
+  cbf_uncertainty_mode: "dynamic"
+
   # --- Soft tube & joint limits ---
   use_soft_tube: false
   lambda_tube: 1.0e5

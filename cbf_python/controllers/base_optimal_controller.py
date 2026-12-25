@@ -30,6 +30,8 @@ Theoretical Overview:
 
 from __future__ import annotations
 from dataclasses import dataclass, field
+import math
+import time
 from typing import Dict, Any, Optional, List
 import numpy as np
 import quadprog
@@ -37,9 +39,17 @@ import pinocchio as pin
 
 from cbf_python.controllers.kernels.numba_kernels import (
     build_free_forced_one_step,
-    assemble_qp_inplace,
+    assemble_qp_inplace_diag,
+    append_cbf_rows_loop_diag,
 )
 from cbf_python.controllers.velocity_scaling import compute_velocity_scaling_for_human_proximity
+
+
+_UNCERTAINTY_MODE_MAP: Dict[str, int] = {
+    "dynamic": 0,
+    "none": 1,
+    "static": 2,
+}
 
 
 @dataclass
@@ -94,6 +104,13 @@ class ControllerConfig:
     robot_capsule_radius: float = 0.08        # Robot link cylindrical capsule radius [m]
     human_capsule_radius: float = 0.08        # Human keypoint/limb sphere/capsule radius [m]
 
+    # SSM Baseline & CBF Uncertainty Ablation Configuration
+    ssm_use_capsules: Optional[bool] = None   # None inherits use_capsules
+    ssm_margin: Optional[float] = None        # None uses C_0 + static_robust_margin
+    ssm_human_max_speed: float = 1.6          # Constant worst-case human speed for classical SSM [m/s]
+    ssm_use_measured_velocity: bool = False   # Use projected measured human velocity in SSM baseline
+    cbf_uncertainty_mode: str = "dynamic"     # "dynamic" (Eq. 26-27), "none" (beta=0), or "static" (worst-case fixed)
+
     @property
     def delta_H(self) -> float:
         """
@@ -103,6 +120,29 @@ class ControllerConfig:
             Delta_H = beta * (sigma_p + sigma_v * T_f_bar + 0.5 * sigma_a * T_f_bar^2)
         """
         return self.beta * (self.sigma_p + self.sigma_v * self.T_f_bar + 0.5 * self.sigma_a * (self.T_f_bar ** 2))
+
+    @property
+    def static_robust_margin(self) -> float:
+        """
+        Constant worst-case evaluation of the dynamic uncertainty margin at T_f_bar:
+            beta * sqrt(sigma_p^2 + (T_f_bar * sigma_v)^2 + 0.25 * T_f_bar^4 * sigma_a^2)
+        """
+        return float(
+            self.beta
+            * math.sqrt(
+                self.sigma_p ** 2
+                + (self.T_f_bar * self.sigma_v) ** 2
+                + 0.25 * (self.T_f_bar ** 4) * (self.sigma_a ** 2)
+            )
+        )
+
+    @property
+    def effective_ssm_margin(self) -> float:
+        """Constant protective separation threshold used by the classical SSM baseline."""
+        if self.ssm_margin is not None:
+            return float(self.ssm_margin)
+        base_c = self.C_0 if self.C_0 is not None else self.C
+        return float(base_c + self.static_robust_margin)
 
     def compute_missed_cycle_margin(
         self,
@@ -271,6 +311,7 @@ class BCFOptimalController:
         # Scaling (3) + Position (2*nq) + Tube (2*nq) + Velocity (2*nq) + Acceleration (2*nq)
         # + Slack non-negativity (nq, if enabled) + Pairwise CBFs (max_obstacles * monitored entities)
         base_constraints = 3 + 2 * 4 * nq + (nq if cfg.use_soft_tube else 0)
+        self.base_constraints = base_constraints
         n_monitored = max(len(self.capsule_segments), 1) if cfg.use_capsules else len(self.frames_ids)
         if useCbf:
             self.n_constraints = base_constraints + cfg.max_obstacles * n_monitored
@@ -381,6 +422,11 @@ class BCFOptimalController:
         # Velocity scaling evaluation
         if not self.check_delta:
             if not self.useCbf:
+                ssm_use_caps = (
+                    cfg.use_capsules
+                    if cfg.ssm_use_capsules is None
+                    else bool(cfg.ssm_use_capsules)
+                )
                 ref_scaling = compute_velocity_scaling_for_human_proximity(
                     model=self.model,
                     data=self.data,
@@ -389,6 +435,15 @@ class BCFOptimalController:
                     ddq=self.ddq,
                     tool_frame_ids=self.frames_ids,
                     human_positions_world=obs_pos,
+                    minimum_distance=cfg.effective_ssm_margin,
+                    reaction_time=cfg.Tr,
+                    max_deceleration=cfg.a_s,
+                    human_max_speed=cfg.ssm_human_max_speed,
+                    capsule_segments=self.capsule_segments if ssm_use_caps else None,
+                    robot_capsule_radius=cfg.robot_capsule_radius,
+                    human_capsule_radius=cfg.human_capsule_radius,
+                    human_velocities_world=obs_vel,
+                    use_measured_human_velocity=cfg.ssm_use_measured_velocity,
                 )
                 self.set_ref_scaling(ref_scaling)
             self.qp_scaling = self.ref_scaling
@@ -397,13 +452,25 @@ class BCFOptimalController:
             self.qp_scaling = 0.0
             self.Dtrajectory_time = 0.0
 
+        # Resolve CBF uncertainty ablation mode
+        mode_str = str(cfg.cbf_uncertainty_mode).strip().lower()
+        if mode_str not in _UNCERTAINTY_MODE_MAP:
+            raise ValueError(
+                f"Unknown cbf_uncertainty_mode '{cfg.cbf_uncertainty_mode}'. "
+                f"Expected one of {tuple(_UNCERTAINTY_MODE_MAP.keys())}."
+            )
+        uncertainty_mode_id = _UNCERTAINTY_MODE_MAP[mode_str]
+
         # Assemble QP constraints and cost parts in-place
         margin_C0 = cfg.C_0 if getattr(cfg, "C_0", None) is not None else cfg.C
-        delta_H = getattr(cfg, "delta_H", 0.0)
+        delta_H_arg = cfg.static_robust_margin if uncertainty_mode_id == 2 else getattr(cfg, "delta_H", 0.0)
         sigma_psi = np.array([cfg.sigma_p, 0.0, cfg.sigma_v, cfg.sigma_a], dtype=np.float64)
         DDtraj_max_eff = 0.0 if self.check_delta else cfg.DDtrajectory_time_max
 
-        row, h_min, d_min, vr_min, vh_min, htest, dtest, i_h, i_d = assemble_qp_inplace(
+        (
+            row, h_min, d_min, vr_min, vh_min, htest, dtest, i_h, i_d,
+            robust_margin_min, tau_star_min, branch_id_min, ah_min, crit_seg_idx, crit_kp_idx,
+        ) = assemble_qp_inplace_diag(
             self.P_vel, self.b_pos, self.b_vel, self.b_scaling,
             self.A, self.c,
             self.FreePos, self.ForcedPos, self.FreeVel, self.ForcedVel,
@@ -414,9 +481,10 @@ class BCFOptimalController:
             cfg.Dq_max, cfg.DDq_max, self.delta_q_max,
             frames_p, frames_v, Jlins, dJlins, obs_pos, obs_vel, obs_acc,
             cfg.Tr, cfg.a_s, margin_C0, cfg.gamma, DDtraj_max_eff, 1e-12, self.qp_scaling, self.useCbf,
-            self.keypoint_to_log, delta_H,
+            self.keypoint_to_log, delta_H_arg,
             sigma_psi, cfg.beta,
             self.capsule_segments, cfg.robot_capsule_radius, cfg.human_capsule_radius,
+            uncertainty_mode_id,
         )
 
         if row < self.n_constraints:
@@ -447,6 +515,9 @@ class BCFOptimalController:
         c = np.ascontiguousarray(self.c, dtype=np.float64)
 
         u = np.zeros(self.n_vars, dtype=np.float64)
+        cbf_active = 0.0
+        cbf_dual_max = 0.0
+        qp_solve_ms = 0.0
 
         # --------------------------------------------------------
         # QP Solution & Safety Fallback Logic
@@ -467,14 +538,27 @@ class BCFOptimalController:
             self.unfeasible_cnt = "UNFEASIBLE"
             self.qp_scaling = 0.0
         else:
+            qp_t0 = time.perf_counter()
             try:
                 # Solve strictly convex QP via Goldfarb-Idnani dual active-set method
-                u, *_ = quadprog.solve_qp(P, b, A.T, c, 0)
+                u, _f, _xu, _iters, lagrangian, iact = quadprog.solve_qp(P, b, A.T, c, 0)
+                qp_solve_ms = (time.perf_counter() - qp_t0) * 1000.0
                 self.N_miss = 0
                 self.u_prev = u.copy()
                 if not self.check_delta:
                     self.unfeasible_cnt = "FEASIBLE"
+                # Extract exact CBF active-set indicator (iact is 1-based; lagrangian is 0-based by row)
+                if self.useCbf and len(iact) > 0:
+                    for act_idx_1based in iact:
+                        row_idx = int(act_idx_1based) - 1
+                        if row_idx >= self.base_constraints and row_idx < row:
+                            dual_val = float(lagrangian[row_idx])
+                            if dual_val > 1e-9:
+                                cbf_active = 1.0
+                                if dual_val > cbf_dual_max:
+                                    cbf_dual_max = dual_val
             except ValueError as err:
+                qp_solve_ms = (time.perf_counter() - qp_t0) * 1000.0
                 if "constraints are inconsistent" in str(err):
                     # Safety fallback mode: command maximum deceleration opposing motion
                     u[:nq] = np.clip(-self.dq / Tc, -cfg.DDq_max, cfg.DDq_max)
@@ -508,6 +592,10 @@ class BCFOptimalController:
         twist = pin.getFrameVelocity(self.model, self.data, self.tool_frame_id, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED)
         frames_v[-1, :] = twist.linear
         expected_trj_err = np.abs(self.q - nominal_q)
+        # Cartesian tracking error evaluated at updated end-effector pose vs nominal pose
+        cart_traj_error = float(np.linalg.norm(Tbt_new.translation - Tbt_nominal.translation))
+        # Ratio against the nominal configured joint-space tube bounds (values > 1 indicate excursion)
+        max_tube_ratio = float(np.max(expected_trj_err / np.maximum(cfg.delta_q_max, 1e-9)))
 
         # --------------------------------------------------------
         # Tube Recovery Strategy
@@ -536,11 +624,24 @@ class BCFOptimalController:
         return {
             "h_min": float(h_min),
             "d_min": float(d_min),
+            "d_true_min": float(dtest),
+            "robust_margin": float(robust_margin_min),
+            "tau_star": float(tau_star_min),
+            "tau_branch_id": int(branch_id_min),
             "vr_min": float(vr_min),
             "vh_min": float(vh_min),
+            "ah_min": float(ah_min),
+            "crit_seg_idx": int(crit_seg_idx),
+            "crit_kp_idx": int(crit_kp_idx),
+            "cbf_active": float(cbf_active),
+            "cbf_dual_max": float(cbf_dual_max),
+            "qp_solve_ms": float(qp_solve_ms),
             "end_effector_pos": frames_p[-1, :].copy(),
             "end_effector_vel": frames_v[-1, :].copy(),
             "trajectory_error": float(trajectory_err),
+            "cart_traj_error": float(cart_traj_error),
+            "max_tube_ratio": float(max_tube_ratio),
+            "deadline_missed": float(1.0 if deadline_missed else 0.0),
             "Tbt_nominal": Tbt_nominal,
             "obs_pos": obs_pos,
             "q": self.q.copy(),
@@ -552,6 +653,95 @@ class BCFOptimalController:
             "unfeasible_cnt": self.unfeasible_cnt,
             "unfeasible": self.unfeasible_cnt,
             "slack": self.slack.copy(),
+        }
+
+    def evaluate_clearance_metrics(
+        self,
+        q: np.ndarray,
+        dq: np.ndarray,
+        ddq: np.ndarray,
+        obs_pos: np.ndarray,
+        obs_vel: np.ndarray,
+        obs_acc: np.ndarray,
+    ) -> Dict[str, Any]:
+        """
+        Evaluate barrier and capsule clearance metrics at (q, dq, ddq) using the exact same
+        geometry, C_0, and dynamic uncertainty kernel as BCFOptimalController.step() with HAS_CBF=False.
+        """
+        cfg = self.cfg
+        if obs_pos is None or obs_pos.size == 0:
+            return {
+                "h_min": 1e9,
+                "d_min": 1e9,
+                "d_true_min": 1e9,
+                "vr_min": 0.0,
+                "vh_min": 0.0,
+                "ah_min": 0.0,
+                "robust_margin": 0.0,
+                "tau_star": 0.0,
+                "tau_branch_id": -1,
+                "crit_seg_idx": -1,
+                "crit_kp_idx": -1,
+            }
+
+        q_arr = np.asarray(q, dtype=np.float64)
+        dq_arr = np.asarray(dq, dtype=np.float64)
+        ddq_arr = np.asarray(ddq, dtype=np.float64)
+        obs_p = np.asarray(obs_pos, dtype=np.float64)
+        obs_v = np.asarray(obs_vel, dtype=np.float64)
+        obs_a = np.asarray(obs_acc, dtype=np.float64)
+
+        pin.computeForwardKinematicsDerivatives(self.model, self.data, q_arr, dq_arr, ddq_arr)
+        pin.updateFramePlacements(self.model, self.data)
+
+        nF = len(self.frames_ids)
+        nq = self.model.nq
+        frames_p = np.zeros((nF, 3), dtype=np.float64)
+        frames_v = np.zeros((nF, 3), dtype=np.float64)
+        Jlins = np.zeros((nF, 3, nq), dtype=np.float64)
+        dJlins = np.zeros((nF, 3, nq), dtype=np.float64)
+
+        for i, f_id in enumerate(self.frames_ids):
+            frames_p[i, :] = self.data.oMf[f_id].translation
+            twist = pin.getFrameVelocity(self.model, self.data, f_id, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED)
+            frames_v[i, :] = twist.linear
+            J = pin.computeFrameJacobian(self.model, self.data, q_arr, f_id, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED)
+            dJ = pin.frameJacobianTimeVariation(self.model, self.data, q_arr, dq_arr, f_id, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED)
+            Jlins[i, :, :] = J[:3, :]
+            dJlins[i, :, :] = dJ[:3, :]
+
+        margin_C0 = cfg.C_0 if getattr(cfg, "C_0", None) is not None else cfg.C
+        sigma_psi = np.array([cfg.sigma_p, 0.0, cfg.sigma_v, cfg.sigma_a], dtype=np.float64)
+        dummy_A = np.zeros((1, self.n_vars), dtype=np.float64)
+        dummy_c = np.zeros(1, dtype=np.float64)
+
+        (
+            _row, h_min, d_min, vr_min, vh_min, _htest, d_true_min, _i_h, _i_d,
+            robust_margin_min, tau_star_min, branch_id_min, ah_min, crit_seg_idx, crit_kp_idx,
+        ) = append_cbf_rows_loop_diag(
+            dummy_A, dummy_c, 0,
+            frames_p, frames_v, obs_p, obs_v, obs_a, Jlins, dJlins, dq_arr,
+            cfg.Tr, cfg.a_s, margin_C0, cfg.gamma, 1e-12, False, -1,
+            getattr(cfg, "delta_H", 0.0), tc=cfg.Tc,
+            sigma_psi=sigma_psi, beta=cfg.beta,
+            capsule_segments=self.capsule_segments,
+            r_robot=cfg.robot_capsule_radius,
+            r_human=cfg.human_capsule_radius,
+            uncertainty_mode_id=0,
+        )
+
+        return {
+            "h_min": float(h_min),
+            "d_min": float(d_min),
+            "d_true_min": float(d_true_min),
+            "vr_min": float(vr_min),
+            "vh_min": float(vh_min),
+            "ah_min": float(ah_min),
+            "robust_margin": float(robust_margin_min),
+            "tau_star": float(tau_star_min),
+            "tau_branch_id": int(branch_id_min),
+            "crit_seg_idx": int(crit_seg_idx),
+            "crit_kp_idx": int(crit_kp_idx),
         }
 
     def update_parameters(self, h: float, d: float, v_rel: float) -> None:
