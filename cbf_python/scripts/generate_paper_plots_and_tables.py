@@ -529,6 +529,7 @@ def compute_uncertainty_calibration(
     csv_path: Path,
     kp_idx: int,
     yaml_ctrl: Dict[str, Any],
+    sigma_p_fixed: Optional[float] = 0.01,
 ) -> Optional[Dict[str, Any]]:
     """Compute Step 1 tracking residuals and Step 2 multi-horizon NNLS fit & coverage."""
     if not csv_path.exists():
@@ -637,9 +638,16 @@ def compute_uncertainty_calibration(
         cov_yaml.append(float(100.0 * np.mean(E <= m_y)))
 
     taus_arr = np.asarray(valid_taus, dtype=float)
-    X = np.column_stack([np.ones_like(taus_arr), taus_arr ** 2, 0.25 * (taus_arr ** 4)])
-    w_q99, _ = nnls(X, (np.asarray(emp_p99_1s) / beta) ** 2)
-    sp_fit, sv_fit, sa_fit = [float(np.sqrt(v)) for v in w_q99]
+    if sigma_p_fixed is not None:
+        sp_fit = float(sigma_p_fixed)
+        X2 = np.column_stack([taus_arr ** 2, 0.25 * (taus_arr ** 4)])
+        y_rem = np.maximum(0.0, (np.asarray(emp_p99_1s) / beta) ** 2 - sp_fit ** 2)
+        w2, _ = nnls(X2, y_rem)
+        sv_fit, sa_fit = float(np.sqrt(w2[0])), float(np.sqrt(w2[1]))
+    else:
+        X = np.column_stack([np.ones_like(taus_arr), taus_arr ** 2, 0.25 * (taus_arr ** 4)])
+        w_q99, _ = nnls(X, (np.asarray(emp_p99_1s) / beta) ** 2)
+        sp_fit, sv_fit, sa_fit = [float(np.sqrt(v)) for v in w_q99]
 
     cov_fit = []
     margin_fit = []
@@ -660,6 +668,7 @@ def compute_uncertainty_calibration(
         "step1_sigma_a": float(np.std(ea_all)),
         "yaml_params": (yaml_sp, yaml_sv, yaml_sa),
         "fit_params": (sp_fit, sv_fit, sa_fit),
+        "sigma_p_fixed": (None if sigma_p_fixed is None else float(sigma_p_fixed)),
         "taus": taus_arr,
         "emp_std": np.asarray(emp_std),
         "emp_p99_1s": np.asarray(emp_p99_1s),
@@ -1335,8 +1344,15 @@ def write_overleaf_tables(
     table_paths["V-A"] = _write_table("V-A", "table_I_params.txt", "Table I (Section V-A)", t1_lines)
 
     # --- Table II: Uncertainty Calibration (Section V-B) ---
+    calib_note = (
+        f"% Calibrated on {calib['csv_name']} (kp {calib['kp_idx']}, "
+        f"{'fixed sigma_p=' + format(calib['sigma_p_fixed'], '.3f') + ' m' if calib.get('sigma_p_fixed') is not None else 'free 3-param NNLS'})."
+        if calib is not None
+        else "% Calibrated row pending (--blind-human-csv not provided)."
+    )
     t2_lines = [
         "% --- TABLE II: EMPIRICAL UNCERTAINTY CALIBRATION ---",
+        calib_note,
         r"\begin{table}[t]",
         r"\centering",
         r"\caption{Empirical Calibration of $\Sigma_\psi$ and One-Sided Prediction Coverage ($\beta = " + f"{beta:.3f}" + r"$)}",
@@ -1517,6 +1533,7 @@ def generate_all(
     config_file: str = "hri_validation_program.yaml",
     blind_human_csv: Optional[Path] = None,
     calib_kp: int = 7,
+    calib_sigma_p: Optional[float] = 0.01,
     use_tex: bool = True,
     zoom_window: Optional[Tuple[float, float]] = None,
 ) -> Dict[str, Any]:
@@ -1532,7 +1549,9 @@ def generate_all(
 
     calib: Optional[Dict[str, Any]] = None
     if blind_human_csv is not None:
-        calib = compute_uncertainty_calibration(blind_human_csv, calib_kp, ctrl_cfg)
+        calib = compute_uncertainty_calibration(
+            blind_human_csv, calib_kp, ctrl_cfg, sigma_p_fixed=calib_sigma_p
+        )
         if calib is not None:
             plot_calibration_figures(calib, section_dirs["V-B"], tex_active)
         else:
@@ -1567,12 +1586,19 @@ def main() -> None:
     parser.add_argument("--config", default="hri_validation_program.yaml", help="YAML config filename in config/.")
     parser.add_argument("--blind-human-csv", default=None, help="Optional recorded blind-human CSV for uncertainty calibration.")
     parser.add_argument("--calib-kp", type=int, default=7, help="Human keypoint index for calibration (default: 7 LEFT_WRIST).")
+    parser.add_argument(
+        "--calib-sigma-p",
+        type=float,
+        default=0.01,
+        help="Fixed physical position noise sigma_p [m] for calibration NNLS (pass < 0 for free 3-parameter fit).",
+    )
     parser.add_argument("--no-usetex", action="store_true", help="Disable matplotlib LaTeX rendering.")
     parser.add_argument("--zoom-window", nargs=2, type=float, default=None, metavar=("T_MIN", "T_MAX"),
                         help="Optional manual time window [s] for Exp 2D zoom plots.")
     args = parser.parse_args()
 
     bh_csv = resolve_path(args.blind_human_csv) if args.blind_human_csv else None
+    calib_sp = None if args.calib_sigma_p < 0.0 else float(args.calib_sigma_p)
     zoom = (float(args.zoom_window[0]), float(args.zoom_window[1])) if args.zoom_window else None
     generate_all(
         results_dir=Path(args.results_dir),
@@ -1580,6 +1606,7 @@ def main() -> None:
         config_file=args.config,
         blind_human_csv=bh_csv,
         calib_kp=args.calib_kp,
+        calib_sigma_p=calib_sp,
         use_tex=(not args.no_usetex),
         zoom_window=zoom,
     )

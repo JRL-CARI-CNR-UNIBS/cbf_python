@@ -19,20 +19,31 @@ sweep_mode: "zip"
 #   3) w=7,  p=2, fc=8 Hz   (recommended balanced default)
 #   4) w=5,  p=2, fc=8 Hz   (most responsive, slightly higher noise)
 #   5) w=7,  p=2, fc=5 Hz   (stronger velocity smoothing at w=7)
-window_size: [9] #, 5, 7]
+# Default sweep compares Singer Kalman filter ('kf') vs. Savitzky-Golay ('savgol').
+filter_type: ["kf", "savgol"]
+kf_sigma_meas: [0.01]
+kf_sigma_a: [4.0]
+kf_tau_a: [0.08]
+window_size: [7]
 poly_order: [2]
-f_cutoff: [15] #, 8.0, 5.0]
+f_cutoff: [8.0]
 max_gap_sec: [0.25]
 max_jump_m: [0.35]
-acc_cutoff_hz: [5]
+acc_cutoff_hz: [5.0]
 acc_max_norm: [null]
 
 # Default settings used by scripts/regenerate_blind_human_kinematics.py
 regenerate:
+  filter_type: "kf"
+  kf_sigma_meas: 0.01
+  kf_sigma_a: 4.0
+  kf_tau_a: 0.08
+  # Savitzky-Golay settings (used when filter_type == "savgol")
   window_size: 7
   poly_order: 2
   f_cutoff: 8.0
+  acc_cutoff_hz: 5.0
+  acc_max_norm: null
+  # Shared dropout / jump reset guards
   max_gap_sec: 0.25
   max_jump_m: 0.35
-  acc_cutoff_hz: -1.0
-  acc_max_norm: null

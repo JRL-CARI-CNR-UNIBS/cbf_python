@@ -11,7 +11,11 @@ import pytest
 import yaml
 
 from cbf_python.experiments.hri_logger_node import HriLoggerNode, format_run_dirname
-from cbf_python.scripts.generate_paper_plots_and_tables import generate_all, main as plotter_main
+from cbf_python.scripts.generate_paper_plots_and_tables import (
+    compute_uncertainty_calibration,
+    generate_all,
+    main as plotter_main,
+)
 from cbf_python.utils.hri_data_logger import (
     EVENT_CSV_HEADER,
     cbf_results_header,
@@ -289,6 +293,41 @@ def test_plotter_cli_defaults_output_dir_to_images(monkeypatch):
         kwargs = mock_gen.call_args.kwargs
         assert kwargs["results_dir"] == Path("results")
         assert kwargs["output_dir"] == Path("images")
+        assert kwargs["calib_sigma_p"] == pytest.approx(0.01)
+
+
+def test_compute_uncertainty_calibration_fixed_sigma_p(tmp_path):
+    rng = np.random.default_rng(42)
+    t = np.arange(0.0, 10.0, 1.0 / 30.0)
+    x = 0.3 + 0.15 * np.sin(1.8 * t) + rng.normal(0.0, 0.005, len(t))
+    y = 0.2 * np.cos(1.3 * t) + rng.normal(0.0, 0.005, len(t))
+    z = 1.3 + 0.05 * np.sin(0.9 * t) + rng.normal(0.0, 0.005, len(t))
+    vx = 0.15 * 1.8 * np.cos(1.8 * t) + rng.normal(0.0, 0.05, len(t))
+    vy = -0.2 * 1.3 * np.sin(1.3 * t) + rng.normal(0.0, 0.05, len(t))
+    vz = 0.05 * 0.9 * np.cos(0.9 * t) + rng.normal(0.0, 0.05, len(t))
+    ax = -0.15 * (1.8 ** 2) * np.sin(1.8 * t) + rng.normal(0.0, 0.3, len(t))
+    ay = -0.2 * (1.3 ** 2) * np.cos(1.3 * t) + rng.normal(0.0, 0.3, len(t))
+    az = -0.05 * (0.9 ** 2) * np.sin(0.9 * t) + rng.normal(0.0, 0.3, len(t))
+
+    csv_path = tmp_path / "synth_human.csv"
+    pd.DataFrame({
+        "time": t,
+        "keypoint07_x": x, "keypoint07_y": y, "keypoint07_z": z,
+        "keypoint07_vel_x": vx, "keypoint07_vel_y": vy, "keypoint07_vel_z": vz,
+        "keypoint07_acc_x": ax, "keypoint07_acc_y": ay, "keypoint07_acc_z": az,
+    }).to_csv(csv_path, index=False)
+
+    res = compute_uncertainty_calibration(
+        csv_path, 7, {"beta": 2.326, "T_f_bar": 0.30, "sigma_p": 0.015, "sigma_v": 0.045, "sigma_a": 0.20},
+        sigma_p_fixed=0.01,
+    )
+    assert res is not None
+    sp, sv, sa = res["fit_params"]
+    assert sp == pytest.approx(0.01)
+    assert np.isfinite(sv) and sv >= 0.0
+    assert np.isfinite(sa) and sa >= 0.0
+    assert res["sigma_p_fixed"] == pytest.approx(0.01)
+    assert np.all(res["cov_fit"] >= 97.5)
 
 
 @pytest.mark.parametrize(

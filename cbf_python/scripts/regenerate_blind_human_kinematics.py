@@ -67,6 +67,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--config", type=str, default="zed_kinematics_sweep.yaml",
         help="YAML config providing default `regenerate:` parameters.",
     )
+    parser.add_argument(
+        "--filter-type", type=str, choices=["savgol", "kf"], default=None,
+        help="Filter backend: 'kf' (Singer Kalman filter) or 'savgol' (Savitzky-Golay + EMA).",
+    )
+    parser.add_argument("--kf-sigma-meas", type=float, default=None)
+    parser.add_argument("--kf-sigma-a", type=float, default=None)
+    parser.add_argument("--kf-tau-a", type=float, default=None)
     parser.add_argument("--window-size", type=int, default=None)
     parser.add_argument("--poly-order", type=int, default=None)
     parser.add_argument("--fcutoff-hz", type=float, default=None)
@@ -96,6 +103,10 @@ def _build_filter_config(args: argparse.Namespace) -> ZedFilterConfig:
 
     amax_raw = args.acc_max_norm if args.acc_max_norm is not None else regen_cfg.get("acc_max_norm", None)
     return ZedFilterConfig(
+        filter_type=str(_pick(args.filter_type, "filter_type", default="savgol")),
+        kf_sigma_meas=float(_pick(args.kf_sigma_meas, "kf_sigma_meas", default=0.01)),
+        kf_sigma_a=float(_pick(args.kf_sigma_a, "kf_sigma_a", default=4.0)),
+        kf_tau_a=float(_pick(args.kf_tau_a, "kf_tau_a", default=0.08)),
         window_size=int(_pick(args.window_size, "window_size", default=7)),
         poly_order=int(_pick(args.poly_order, "poly_order", default=2)),
         fcutoff_hz=float(_pick(args.fcutoff_hz, "fcutoff_hz", "f_cutoff", default=8.0)),

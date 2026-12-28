@@ -46,6 +46,10 @@ def expand_filter_configs(sweep_cfg: Dict[str, Any]) -> List[ZedFilterConfig]:
     if mode not in {"zip", "grid"}:
         raise ValueError(f"Unsupported sweep_mode {mode!r}; expected 'zip' or 'grid'.")
 
+    filter_types = _as_list(sweep_cfg.get("filter_type", ["savgol"]))
+    kf_sigma_meas_list = _as_list(sweep_cfg.get("kf_sigma_meas", [0.01]))
+    kf_sigma_a_list = _as_list(sweep_cfg.get("kf_sigma_a", [4.0]))
+    kf_tau_a_list = _as_list(sweep_cfg.get("kf_tau_a", [0.08]))
     window_sizes = _as_list(sweep_cfg.get("window_size", [25]))
     poly_orders = _as_list(sweep_cfg.get("poly_order", [2]))
     f_cutoffs = _as_list(sweep_cfg.get("f_cutoff", sweep_cfg.get("fcutoff_hz", [-1.0])))
@@ -55,6 +59,10 @@ def expand_filter_configs(sweep_cfg: Dict[str, Any]) -> List[ZedFilterConfig]:
     acc_max_norms = _as_list(sweep_cfg.get("acc_max_norm", [None]))
 
     param_lists = {
+        "filter_type": filter_types,
+        "kf_sigma_meas": kf_sigma_meas_list,
+        "kf_sigma_a": kf_sigma_a_list,
+        "kf_tau_a": kf_tau_a_list,
         "window_size": window_sizes,
         "poly_order": poly_orders,
         "f_cutoff": f_cutoffs,
@@ -69,6 +77,7 @@ def expand_filter_configs(sweep_cfg: Dict[str, Any]) -> List[ZedFilterConfig]:
 
     if mode == "grid":
         combos = list(itertools.product(
+            filter_types, kf_sigma_meas_list, kf_sigma_a_list, kf_tau_a_list,
             window_sizes, poly_orders, f_cutoffs, max_gaps, max_jumps, acc_cutoffs, acc_max_norms
         ))
     else:
@@ -85,6 +94,10 @@ def expand_filter_configs(sweep_cfg: Dict[str, Any]) -> List[ZedFilterConfig]:
             return vals * target_len if len(vals) == 1 else vals
 
         combos = list(zip(
+            _bcast(filter_types),
+            _bcast(kf_sigma_meas_list),
+            _bcast(kf_sigma_a_list),
+            _bcast(kf_tau_a_list),
             _bcast(window_sizes),
             _bcast(poly_orders),
             _bcast(f_cutoffs),
@@ -95,9 +108,13 @@ def expand_filter_configs(sweep_cfg: Dict[str, Any]) -> List[ZedFilterConfig]:
         ))
 
     configs: List[ZedFilterConfig] = []
-    for w, p, fc, gap, jump, afc, amax in combos:
+    for ftype, kf_r, kf_sa, kf_tau, w, p, fc, gap, jump, afc, amax in combos:
         configs.append(
             ZedFilterConfig(
+                filter_type=str(ftype),
+                kf_sigma_meas=float(kf_r),
+                kf_sigma_a=float(kf_sa),
+                kf_tau_a=float(kf_tau),
                 window_size=int(w),
                 poly_order=int(p),
                 fcutoff_hz=float(fc),

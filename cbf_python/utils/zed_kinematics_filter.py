@@ -31,6 +31,10 @@ def _fmt_float_tag(value: float) -> str:
 class ZedFilterConfig:
     """Parameters matching `SkeletonKinematicsNode` plus optional acc post-filters."""
 
+    filter_type: str = "savgol"
+    kf_sigma_meas: float = 0.01
+    kf_sigma_a: float = 4.0
+    kf_tau_a: float = 0.08
     window_size: int = 25
     poly_order: int = 2
     fcutoff_hz: float = -1.0
@@ -39,11 +43,20 @@ class ZedFilterConfig:
     acc_cutoff_hz: float = -1.0
     acc_max_norm: Optional[float] = None
 
+    def __post_init__(self) -> None:
+        self.filter_type = str(self.filter_type).strip().lower()
+        if self.filter_type not in {"savgol", "kf"}:
+            raise ValueError(
+                f"Unsupported filter_type {self.filter_type!r}; expected 'savgol' or 'kf'."
+            )
+
     @property
     def effective_window_size(self) -> int:
         return max(int(self.window_size), max(3, int(self.poly_order) + 1))
 
     def label(self) -> str:
+        if self.filter_type == "kf":
+            return f"kf(tau={self.kf_tau_a:g}s, sa={self.kf_sigma_a:g}, R={self.kf_sigma_meas:g}m)"
         fc_str = "off" if self.fcutoff_hz <= 0.0 else f"{self.fcutoff_hz:g}Hz"
         parts = [f"w={self.effective_window_size}", f"p={self.poly_order}", f"fc={fc_str}"]
         if self.acc_cutoff_hz > 0.0:
@@ -53,6 +66,12 @@ class ZedFilterConfig:
         return ", ".join(parts)
 
     def filename_tag(self) -> str:
+        if self.filter_type == "kf":
+            return (
+                f"kf_tau{_fmt_float_tag(self.kf_tau_a)}"
+                f"_sa{_fmt_float_tag(self.kf_sigma_a)}"
+                f"_r{_fmt_float_tag(self.kf_sigma_meas)}"
+            )
         fc_str = "off" if self.fcutoff_hz <= 0.0 else _fmt_float_tag(self.fcutoff_hz)
         tag = f"w{self.effective_window_size}_p{self.poly_order}_fc{fc_str}"
         if self.acc_cutoff_hz > 0.0:
@@ -123,6 +142,111 @@ def _lpf_update_one_pole(
     return out, out.copy(), t_now
 
 
+def _run_singer_kf_on_trajectory(
+    ts_arr: np.ndarray,
+    pos_arr: np.ndarray,
+    cfg: ZedFilterConfig,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Replay the Singer (Gauss-Markov) 3-state Kalman filter per axis."""
+    n_samples = ts_arr.size
+    vel_out = np.zeros((n_samples, 3), dtype=np.float64)
+    acc_out = np.zeros((n_samples, 3), dtype=np.float64)
+
+    sigma_meas = float(cfg.kf_sigma_meas)
+    sigma_a = float(cfg.kf_sigma_a)
+    tau_safe = max(float(cfg.kf_tau_a), 1e-6)
+    alpha = 1.0 / tau_safe
+    R = sigma_meas * sigma_meas
+    sa2 = sigma_a * sigma_a
+    q_c = 2.0 * alpha * sa2
+
+    x = np.zeros((3, 3), dtype=np.float64)
+    P = np.diag(np.array([R, 1.0, sa2], dtype=np.float64))
+    last_t = -1.0
+    last_p = np.zeros(3, dtype=np.float64)
+
+    for idx in range(n_samples):
+        t_now = float(ts_arr[idx])
+        px = float(pos_arr[idx, 0])
+        py = float(pos_arr[idx, 1])
+        pz = float(pos_arr[idx, 2])
+
+        valid_sample = (
+            math.isfinite(t_now)
+            and math.isfinite(px)
+            and math.isfinite(py)
+            and math.isfinite(pz)
+            and not _is_zero_vec3(px, py, pz)
+        )
+
+        if valid_sample:
+            p_meas = np.array([px, py, pz], dtype=np.float64)
+            need_init = last_t < 0.0
+            dt = 0.0
+            if not need_init:
+                dt = t_now - last_t
+                jump = math.sqrt(
+                    (px - last_p[0]) ** 2 + (py - last_p[1]) ** 2 + (pz - last_p[2]) ** 2
+                )
+                if (
+                    (not math.isfinite(dt))
+                    or dt <= 0.0
+                    or dt > cfg.max_gap_sec
+                    or jump > cfg.max_jump_m
+                ):
+                    need_init = True
+
+            if need_init:
+                x[:] = 0.0
+                x[0, :] = p_meas
+                P = np.diag(np.array([R, 1.0, sa2], dtype=np.float64))
+                last_t = t_now
+                last_p = p_meas.copy()
+                continue
+
+            at = alpha * dt
+            e_at = math.exp(-at)
+            F = np.array(
+                [
+                    [1.0, dt, (at - 1.0 + e_at) / (alpha * alpha)],
+                    [0.0, 1.0, (1.0 - e_at) / alpha],
+                    [0.0, 0.0, e_at],
+                ],
+                dtype=np.float64,
+            )
+            dt2 = dt * dt
+            dt3 = dt2 * dt
+            dt4 = dt3 * dt
+            dt5 = dt4 * dt
+            Q = q_c * np.array(
+                [
+                    [dt5 / 20.0, dt4 / 8.0, dt3 / 6.0],
+                    [dt4 / 8.0, dt3 / 3.0, dt2 / 2.0],
+                    [dt3 / 6.0, dt2 / 2.0, dt],
+                ],
+                dtype=np.float64,
+            )
+
+            x = F @ x
+            P = F @ P @ F.T + Q
+            S = P[0, 0] + R
+            K = P[:, 0] / S
+            x = x + np.outer(K, p_meas - x[0, :])
+            P = P - np.outer(K, P[0, :])
+            P = 0.5 * (P + P.T)
+
+            vel_out[idx] = x[1, :]
+            acc_out[idx] = x[2, :]
+            last_t = t_now
+            last_p = p_meas.copy()
+        else:
+            if last_t >= 0.0 and math.isfinite(t_now) and (t_now - last_t) > cfg.max_gap_sec:
+                last_t = -1.0
+                x[:] = 0.0
+
+    return vel_out, acc_out
+
+
 def run_zed_kinematics_on_trajectory(
     ts: np.ndarray,
     pos: np.ndarray,
@@ -144,6 +268,9 @@ def run_zed_kinematics_on_trajectory(
         raise ValueError(f"ts must be 1D, got shape {ts_arr.shape}")
     if pos_arr.shape != (ts_arr.size, 3):
         raise ValueError(f"pos must have shape ({ts_arr.size}, 3), got {pos_arr.shape}")
+
+    if cfg.filter_type == "kf":
+        return _run_singer_kf_on_trajectory(ts_arr, pos_arr, cfg)
 
     n_samples = ts_arr.size
     vel_out = np.zeros((n_samples, 3), dtype=np.float64)
