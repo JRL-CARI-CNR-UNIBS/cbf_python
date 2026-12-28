@@ -351,6 +351,14 @@ def main() -> None:
         "cbf_uncertainty_mode": cfg.cbf_uncertainty_mode,
         "cbf_mode": cfg.cbf_mode,
         "C_0": float(cfg.C_0),
+        "enable_deadline_fallback": bool(cfg.enable_deadline_fallback),
+        "missed_cycle_v_r_bar": float(cfg.missed_cycle_v_r_bar),
+        "missed_cycle_v_h_bar": float(cfg.missed_cycle_v_h_bar),
+        "missed_cycle_a_r_bar": float(cfg.missed_cycle_a_r_bar),
+        "missed_cycle_a_h_bar": float(cfg.missed_cycle_a_h_bar),
+        "missed_cycle_margin": float(cfg.missed_cycle_margin),
+        "effective_C0": float(cfg.effective_C0),
+        "qp_deadline_s": float(cfg.effective_qp_deadline_s),
         "beta": float(cfg.beta),
         "T_f_bar": float(cfg.T_f_bar),
         "sigma_p": float(cfg.sigma_p),
@@ -459,6 +467,7 @@ def main() -> None:
                     nominal_q=nom_q,
                     nominal_Dq=nom_dq,
                     nominal_DDq=nom_ddq,
+                    step_start_time=loop_start,
                 )
                 # Unified capsule-kernel clearance evaluation (identical ruler as optimal & ssm)
                 clr = ctrl.evaluate_clearance_metrics(
@@ -493,6 +502,7 @@ def main() -> None:
                     nominal_q=nom_q,
                     nominal_Dq=nom_dq,
                     nominal_DDq=nom_ddq,
+                    step_start_time=loop_start,
                 )
                 h_true = float(out["h_min"])
                 d_true = float(out["d_min"])
@@ -513,6 +523,7 @@ def main() -> None:
                     nominal_q=nom_q,
                     nominal_Dq=nom_dq,
                     nominal_DDq=nom_ddq,
+                    step_start_time=loop_start,
                 )
                 h_true = float(out["h_min"])
                 d_true = float(out["d_min"])
@@ -531,7 +542,11 @@ def main() -> None:
             bridge.sendCommand(q)
             ee_pos = out["end_effector_pos"]
             loop_total_ms = (time.perf_counter() - loop_start) * 1000.0
-            deadline_missed = 1.0 if loop_total_ms > (cfg.Tc * 1000.0) else 0.0
+            deadline_missed = (
+                1.0
+                if (out.get("deadline_missed", 0.0) > 0.5 or loop_total_ms > (cfg.effective_qp_deadline_s * 1000.0))
+                else 0.0
+            )
 
             # 7d. Warn once if tool0 approaches the static table/rail/column/operator envelope
             if (ee_pos[2] < min_z_guard or ee_pos[0] > max_x_guard or abs(ee_pos[1]) > max_y_guard) and not guardrail_warned:

@@ -1,0 +1,38 @@
+# Configuration for offline sweeping and regenerating ZED skeleton kinematics
+# Mirrors zed_skeleton_kinematics/skeleton_kinematics_node.py
+
+input_csv: "cbf_python/skeleton_vectors/blind_human_20261228_091012.csv"
+keypoint_index: 7
+time_window_s: [5.0, 20.0]
+output_dir: "results/zed_filter_sweep"
+show_plot: false
+reference_butter_hz: 4.0
+
+# "zip" pairs parameter lists element-wise (length-1 lists are broadcast).
+# "grid" evaluates the Cartesian product of all parameter lists.
+sweep_mode: "zip"
+
+# Initialized with the current node configuration (w=25, p=2, fc=35 Hz)
+# followed by recommended lower-lag / better-smoothed candidates:
+#   1) w=25, p=2, fc=35 Hz  (current live config — heavy lag, EMA > Nyquist)
+#   2) w=11, p=2, fc=8 Hz   (conservative reduction)
+#   3) w=7,  p=2, fc=8 Hz   (recommended balanced default)
+#   4) w=5,  p=2, fc=8 Hz   (most responsive, slightly higher noise)
+#   5) w=7,  p=2, fc=5 Hz   (stronger velocity smoothing at w=7)
+window_size: [9] #, 5, 7]
+poly_order: [2]
+f_cutoff: [15] #, 8.0, 5.0]
+max_gap_sec: [0.25]
+max_jump_m: [0.35]
+acc_cutoff_hz: [5]
+acc_max_norm: [null]
+
+# Default settings used by scripts/regenerate_blind_human_kinematics.py
+regenerate:
+  window_size: 7
+  poly_order: 2
+  f_cutoff: 8.0
+  max_gap_sec: 0.25
+  max_jump_m: 0.35
+  acc_cutoff_hz: -1.0
+  acc_max_norm: null

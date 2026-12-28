@@ -52,7 +52,13 @@ from scipy.optimize import nnls
 from scipy.signal import butter, filtfilt
 import yaml
 
-from cbf_python.utils.config_loader import load_yaml, resolve_path
+from cbf_python.controllers.base_optimal_controller import ControllerConfig
+from cbf_python.utils.config_loader import (
+    load_yaml,
+    populate_controller_config,
+    populate_controller_from_params_config,
+    resolve_path,
+)
 
 
 # ==============================================================================
@@ -1215,6 +1221,28 @@ def _mean_std_str(vals: List[float], fmt: str = ".2f") -> str:
     return rf"${np.mean(clean):{fmt}} \pm {np.std(clean):{fmt}}$"
 
 
+def _fmt_latex_weight(val: float) -> str:
+    """Format a scalar QP weight nicely for IEEE LaTeX tables."""
+    if val is None or not math.isfinite(val):
+        return "--"
+    if val == 0.0:
+        return "0"
+    mag = abs(val)
+    if 0.01 <= mag < 1000.0:
+        return f"{val:.2f}" if mag >= 1.0 else f"{val:.3f}"
+    exp = int(math.floor(math.log10(mag)))
+    mant = val / (10.0 ** exp)
+    return rf"${mant:.2f} \times 10^{{{exp}}}$"
+
+
+def _fmt_joint_bounds(arr: np.ndarray, unit: str) -> str:
+    """Compactly format 6-DOF symmetric joint bounds."""
+    vals = np.asarray(arr, dtype=float).reshape(-1)
+    if vals.size == 6 and np.allclose(vals[:3], vals[0], atol=1e-3) and np.allclose(vals[3:], vals[3], atol=1e-3):
+        return rf"$\pm {vals[0]:.2f}$ (J1--3), $\pm {vals[3]:.2f}$ (J4--6)~{unit}"
+    return rf"$\pm {float(np.min(vals)):.2f}$--${float(np.max(vals)):.2f}$~{unit}"
+
+
 def write_overleaf_tables(
     section_dirs: Dict[str, Path],
     prog_cfg: Dict[str, Any],
@@ -1222,14 +1250,47 @@ def write_overleaf_tables(
     runs: List[RunData],
 ) -> Dict[str, Path]:
     ctrl = prog_cfg.get("controller", {})
-    c0 = float(ctrl.get("C_0", 0.10))
-    beta = float(ctrl.get("beta", 2.326))
-    t_f_bar = float(ctrl.get("T_f_bar", 0.30))
-    sp = float(ctrl.get("sigma_p", 0.015))
-    sv = float(ctrl.get("sigma_v", 0.045))
-    sa = float(ctrl.get("sigma_a", 0.20))
-    static_m = beta * math.sqrt(sp ** 2 + (t_f_bar * sv) ** 2 + 0.25 * (t_f_bar ** 4) * (sa ** 2))
-    delta_deg = float(ctrl.get("delta_deg", 6.0))
+    cfg = ControllerConfig()
+    populate_controller_config(cfg, ctrl)
+    csv_meta: Optional[Dict[str, Any]] = None
+    try:
+        csv_meta = populate_controller_from_params_config(cfg, ctrl, verbose=False)
+    except Exception:
+        csv_meta = None
+
+    c0 = float(cfg.C_0 if cfg.C_0 is not None else cfg.C)
+    beta = float(cfg.beta)
+    t_f_bar = float(cfg.T_f_bar)
+    sp = float(cfg.sigma_p)
+    sv = float(cfg.sigma_v)
+    sa = float(cfg.sigma_a)
+    static_m = float(cfg.static_robust_margin)
+    c_ssm = float(cfg.effective_ssm_margin)
+    d_miss_mm = float(cfg.missed_cycle_margin * 1000.0)
+    c_rob = float(cfg.effective_C0)
+    deadline_ms = float(cfg.effective_qp_deadline_s * 1000.0)
+    n_capsules = max(len(cfg.robot_links) - 1, 1) if cfg.use_capsules else len(cfg.robot_links)
+    delta_deg = float(
+        csv_meta["delta_deg"]
+        if (csv_meta and csv_meta.get("delta_deg") is not None)
+        else ctrl.get("delta_deg", 6.0)
+    )
+    optuna_note = (
+        f"% Active QP weights loaded from {Path(csv_meta['source_file']).name} "
+        f"(rank={csv_meta.get('rank')}, trial={csv_meta.get('trial_number')})."
+        if csv_meta
+        else "% Active QP weights read directly from YAML controller section."
+    )
+    miss_str = (
+        rf"{d_miss_mm:.1f}~mm / {c_rob:.3f}~m"
+        if cfg.enable_deadline_fallback
+        else rf"disabled / {c_rob:.3f}~m"
+    )
+    miss_bounds_str = (
+        rf"{cfg.missed_cycle_v_r_bar:.1f}, {cfg.missed_cycle_v_h_bar:.1f}~m/s; "
+        rf"{cfg.missed_cycle_a_r_bar:.1f}, {cfg.missed_cycle_a_h_bar:.1f}~m/s$^2$"
+    )
+    hz = 1.0 / cfg.Tc if cfg.Tc > 0.0 else 0.0
 
     def _write_table(sec_key: str, filename: str, table_label: str, body_lines: List[str]) -> Path:
         header = [
@@ -1247,24 +1308,29 @@ def write_overleaf_tables(
 
     # --- Table I: Parameters (Section V-A) ---
     t1_lines = [
-        "% --- TABLE I: HARDWARE, SAFETY, AND CONTROLLER PARAMETERS ---",
-        r"\begin{table}[t]",
+        "% --- TABLE I: HARDWARE, SAFETY, UNCERTAINTY, AND QP CONTROLLER PARAMETERS ---",
+        optuna_note,
+        r"\begin{table*}[t]",
         r"\centering",
-        r"\caption{Controller, Safety, Capsule, and Sensing Uncertainty Parameters}",
+        r"\caption{Controller, Safety, Capsule, Uncertainty, Missed-Cycle Fallback, and Joint-Limit Parameters}",
         r"\label{tab:params}",
         r"\begin{tabular}{ll|ll}",
         r"\toprule",
-        r"Parameter & Value & Parameter & Value \\",
+        r"\multicolumn{2}{c|}{\textbf{Safety, Geometry \& Uncertainty}} & \multicolumn{2}{c}{\textbf{Task-Scaling QP \& Kinematic Limits}} \\",
         r"\midrule",
-        rf"Control period $T_c$ & {float(ctrl.get('Tc', 0.002))*1000:.1f}~ms (500~Hz) & Reaction time $T_r$ & {float(ctrl.get('Tr', 0.15)):.2f}~s \\",
-        rf"Braking decel. $a_s$ & {float(ctrl.get('a_s', 2.5)):.2f}~m/s$^2$ & Static clearance $C_0$ & {c0:.2f}~m \\",
-        rf"Capsule radius $r_r$ & {float(ctrl.get('robot_capsule_radius', 0.025)):.3f}~m & Human radius $r_h$ & {float(ctrl.get('human_capsule_radius', 0.025)):.3f}~m \\",
-        rf"Confidence $\beta$ & {beta:.3f} (99\% 1-sided) & Max horizon $\bar{{T}}_f$ & {t_f_bar:.2f}~s \\",
-        rf"$\sigma_p / \sigma_v / \sigma_a$ & {sp:.3f}\,m / {sv:.3f}\,m/s / {sa:.2f}\,m/s$^2$ & Static $\beta\sigma_{{\mathrm{{eff}}}}(\bar{{T}}_f)$ & {static_m:.3f}~m \\",
-        rf"Base tube $\bar{{\delta}}$ & {delta_deg:.1f}$^\circ$ & Default $\hat{{v}}_h$ (legacy) & {float(ctrl.get('ssm_human_max_speed', 1.6)):.1f}~m/s \\",
+        rf"Control period $\Delta t$ & {cfg.Tc*1000:.1f}~ms ({hz:.0f}~Hz) & CBF decay gain $\gamma$ & {_fmt_latex_weight(cfg.gamma)} \\",
+        rf"Reaction time $T_r$ & {cfg.Tr:.2f}~s & Position weight $\lambda_{{\mathrm{{pos}}}}$ & {_fmt_latex_weight(cfg.lambda_pos)} \\",
+        rf"Braking decel. $a_s$ & {cfg.a_s:.2f}~m/s$^2$ & Velocity weight $\lambda_{{\mathrm{{vel}}}}$ & {_fmt_latex_weight(cfg.lambda_vel)} \\",
+        rf"Static clearance $C$ & {c0:.2f}~m & Scaling weight $\lambda_{{\mathrm{{scaling}}}}$ & {_fmt_latex_weight(cfg.lambda_scaling)} \\",
+        rf"Missed-cycle $\Delta d_{{\mathrm{{miss}}}}$ / $C^{{\mathrm{{rob}}}}$ & {miss_str} & Accel. weight $\lambda_{{\mathrm{{acc}}}}$ & {_fmt_latex_weight(cfg.lambda_acc)} \\",
+        rf"Bounds $\bar{{v}}_r,\bar{{v}}_h$; $\bar{{a}}_r,\bar{{a}}_h$ & {miss_bounds_str} & Ref. path scaling $\dot{{\bar{{\xi}}}}$ & 1.0 \\",
+        rf"Capsules $k$ / keypoints $m$ & {n_capsules} ($r_r={cfg.robot_capsule_radius:.3f}$\,m) / 18 ($r_h={cfg.human_capsule_radius:.3f}$\,m) & Max scaling accel. $\ddot{{\xi}}_{{\max}}$ & {cfg.DDtrajectory_time_max:.2f}~s$^{{-2}}$ \\",
+        rf"Confidence $\beta$ / horizon $\bar{{T}}_f$ & {beta:.3f} (99\% 1-sided) / {t_f_bar:.2f}~s & Tube profile $\delta_{{\mathrm{{nom}}}}$ & $[1,1,2,2,4,4]\cdot {delta_deg:.1f}^\circ$ \\",
+        rf"$\sigma_p / \sigma_v / \sigma_a$ & {sp:.3f}\,m / {sv:.3f}\,m/s / {sa:.2f}\,m/s$^2$ & Joint vel. limits $\dot{{q}}_{{\max}}$ & {_fmt_joint_bounds(cfg.Dq_max, 'rad/s')} \\",
+        rf"Static $\beta\sigma_{{\mathrm{{eff}}}}(\bar{{T}}_f)$ / legacy $\hat{{v}}_h$ & {static_m:.3f}~m ($C_{{\mathrm{{ssm}}}}={c_ssm:.3f}$\,m) / {cfg.ssm_human_max_speed:.1f}~m/s & Joint accel. limits $\ddot{{q}}_{{\max}}$ & {_fmt_joint_bounds(cfg.DDq_max, 'rad/s$^2$')} \\",
         r"\bottomrule",
         r"\end{tabular}",
-        r"\end{table}",
+        r"\end{table*}",
     ]
     table_paths["V-A"] = _write_table("V-A", "table_I_params.txt", "Table I (Section V-A)", t1_lines)
 
@@ -1416,7 +1482,7 @@ def write_overleaf_tables(
         "% --- TABLE VI: REAL-TIME 500 HZ COMPUTATIONAL FEASIBILITY ---",
         r"\begin{table}[t]",
         r"\centering",
-        r"\caption{Real-Time Execution Latency Summary (2.0\,ms Cycle Budget)}",
+        rf"\caption{{Real-Time Execution Latency Summary ({deadline_ms:.1f}\,ms Cycle Budget)}}",
         r"\label{tab:timing}",
         r"\begin{tabular}{lccccc}",
         r"\toprule",
@@ -1427,7 +1493,7 @@ def write_overleaf_tables(
         arrs = [pd.to_numeric(r.cbf[col], errors="coerce").dropna().to_numpy(dtype=float) for r in pool_t if col in r.cbf.columns]
         if arrs:
             vals = np.concatenate(arrs)
-            miss_pct = float(100.0 * np.mean(vals > 2.0)) if col == "loop_total_ms" else 0.0
+            miss_pct = float(100.0 * np.mean(vals > deadline_ms)) if col == "loop_total_ms" else 0.0
             miss_str = f"{miss_pct:.4f}" if col == "loop_total_ms" else "--"
             t6_lines.append(
                 rf"{lbl} & {np.mean(vals):.3f} & {np.percentile(vals, 95):.3f} & {np.percentile(vals, 99):.3f} & {np.max(vals):.3f} & {miss_str} \\"

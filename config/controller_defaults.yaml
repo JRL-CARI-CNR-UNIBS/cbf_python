@@ -34,3 +34,11 @@ DDq_max: [15.70796327, 15.70796327, 15.70796327, 31.41592654, 31.41592654, 31.41
 # Tube limits (rad)
 delta_q_max: [0.07853982, 0.07853982, 0.15707963, 0.15707963, 0.31415927, 0.31415927]
 delta_unfeasible: [0.005, 0.005, 0.01, 0.01, 0.02, 0.02]
+
+# Missed-cycle deadline fallback & margin (Eq. 36-38)
+enable_deadline_fallback: true
+missed_cycle_v_r_bar: 1.0
+missed_cycle_v_h_bar: 1.6
+missed_cycle_a_r_bar: 2.5
+missed_cycle_a_h_bar: 4.5
+qp_deadline_s: null

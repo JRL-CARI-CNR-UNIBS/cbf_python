@@ -139,3 +139,44 @@ def test_populate_controller_from_params_config():
     assert res_enabled["trial_number"] == 2528
     assert abs(cfg.gamma - 2.38196) < 1e-4
 
+
+def test_deadline_fallback_yaml_loading():
+    """Verify missed-cycle deadline fallback flag and bounds load from YAML and custom dicts."""
+    for fname in ("hri_validation_program.yaml", "controller_defaults.yaml"):
+        raw = load_yaml(fname)
+        data = raw["controller"] if "controller" in raw else raw
+        cfg = ControllerConfig()
+        populate_controller_config(cfg, data)
+        assert cfg.enable_deadline_fallback is True
+        assert cfg.missed_cycle_v_r_bar == pytest.approx(1.0)
+        assert cfg.missed_cycle_v_h_bar == pytest.approx(1.6)
+        assert cfg.missed_cycle_a_r_bar == pytest.approx(2.5)
+        assert cfg.missed_cycle_a_h_bar == pytest.approx(4.5)
+        assert cfg.qp_deadline_s is None
+        expected_miss = (1.0 + 1.6) * cfg.Tc + 0.5 * (2.5 + 4.5) * (cfg.Tc ** 2)
+        assert cfg.missed_cycle_margin == pytest.approx(expected_miss)
+        assert cfg.effective_C0 == pytest.approx(cfg.C_0 + expected_miss)
+        assert cfg.effective_qp_deadline_s == pytest.approx(cfg.Tc)
+
+    cfg_custom = ControllerConfig()
+    populate_controller_config(
+        cfg_custom,
+        {
+            "Tc": 0.002,
+            "C_0": 0.10,
+            "enable_deadline_fallback": False,
+            "missed_cycle_v_r_bar": 2.0,
+            "missed_cycle_v_h_bar": 2.0,
+            "missed_cycle_a_r_bar": 5.0,
+            "missed_cycle_a_h_bar": 15.0,
+            "qp_deadline_s": 0.0018,
+        },
+    )
+    assert cfg_custom.enable_deadline_fallback is False
+    assert cfg_custom.missed_cycle_margin == 0.0
+    assert cfg_custom.effective_C0 == pytest.approx(0.10)
+    assert cfg_custom.effective_qp_deadline_s == pytest.approx(0.0018)
+    expected_custom_miss = (2.0 + 2.0) * 0.002 + 0.5 * (5.0 + 15.0) * (0.002 ** 2)
+    assert cfg_custom.compute_missed_cycle_margin() == pytest.approx(expected_custom_miss)
+    assert cfg_custom.compute_robust_margin() == pytest.approx(0.10 + expected_custom_miss)
+

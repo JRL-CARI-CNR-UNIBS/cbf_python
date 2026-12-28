@@ -238,6 +238,24 @@ def test_generate_all_standalone_plots_and_latex_tables(tmp_path):
         assert rf"\label{{{lbl}}}" in txt
         assert txt.count(r"\begin{table") == txt.count(r"\end{table") == 1
 
+    t1_txt = out["table_paths"]["V-A"].read_text(encoding="utf-8")
+    for token in (
+        r"\Delta t",
+        r"\Delta d_{\mathrm{miss}}",
+        r"C^{\mathrm{rob}}",
+        r"\bar{v}_r",
+        r"\gamma",
+        r"\lambda_{\mathrm{pos}}",
+        r"\lambda_{\mathrm{vel}}",
+        r"\lambda_{\mathrm{scaling}}",
+        r"\lambda_{\mathrm{acc}}",
+        r"\ddot{\xi}_{\max}",
+        r"\delta_{\mathrm{nom}}",
+        r"\dot{q}_{\max}",
+        r"\ddot{q}_{\max}",
+    ):
+        assert token in t1_txt, f"Missing {token} in table_I_params.txt"
+
 
 def test_generate_all_empty_results_dir_graceful(tmp_path):
     out_dir = tmp_path / "out_empty"

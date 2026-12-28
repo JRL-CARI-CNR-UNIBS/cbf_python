@@ -282,6 +282,12 @@ You can switch controllers and settings either via **CLI flags** (preferred duri
 | Config Key (`controller:`) | Valid Values | Purpose / Equivalent CLI Flag |
 | --- | --- | --- |
 | `cbf_mode` | `"predictive"`, `"ssm_cbf"`, `"ssm_cbf_fixed"` | Selects CBF formulation (`--controller optimal / ssm_cbf / ssm_cbf_fixed`). |
+| `enable_deadline_fallback` | `true`, `false` | Activates $\Delta d_{\mathrm{miss}}$ in the barrier threshold (`C_0 + Δd_miss`) and runtime deadline-overrun fallback (`N_miss=1` ZOH hold, `N_miss>1` deadbeat braking). |
+| `missed_cycle_v_r_bar` | float `[m/s]` (default `1.0`) | Conservative robot-point speed bound $\bar{v}_r$ used in $\Delta d_{\mathrm{miss}}$. |
+| `missed_cycle_v_h_bar` | float `[m/s]` (default `1.6`) | Conservative human-point speed bound $\bar{v}_h$ used in $\Delta d_{\mathrm{miss}}$. |
+| `missed_cycle_a_r_bar` | float `[m/s²]` (default `2.5`) | Conservative robot-point acceleration bound $\bar{a}_r$ used in $\Delta d_{\mathrm{miss}}$. |
+| `missed_cycle_a_h_bar` | float `[m/s²]` (default `4.5`) | Conservative human-point acceleration bound $\bar{a}_h$ used in $\Delta d_{\mathrm{miss}}$. |
+| `qp_deadline_s` | `null` or float `[s]` | Real-time cycle budget for deadline-overrun detection (`null` uses `Tc`). |
 | `cbf_uncertainty_mode` | `"dynamic"`, `"none"`, `"static"` | Selects predictive barrier tightening (`--uncertainty-mode dynamic / none / static`). `none` is blocked on real hardware. |
 | `ssm_use_capsules` | `true`, `false`, `null` | Aligns SSM baseline geometry with the capsule chain (`null` inherits `use_capsules`). |
 | `ssm_margin` | `null` or float `[m]` | Constant SSM separation margin (`null` computes worst-case `C_0 + β σ_eff(T̄_f)`). |

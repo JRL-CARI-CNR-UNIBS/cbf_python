@@ -942,7 +942,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     parser = argparse.ArgumentParser(description="Train ARD GPR models and plot learned curves + 95% CIs")
     parser.add_argument("--csv", type=str, default="gpr_training_dataset.csv", help="Input GPR training CSV")
     parser.add_argument("--model-out", type=str, default="gpr_model.npz", help="Output model archive (.npz)")
-    parser.add_argument("--plot-dir", type=str, default="imgs/gpr", help="Output directory for generated PNG plots")
+    parser.add_argument("--plot-dir", type=str, default="images/gpr", help="Output directory for generated PNG plots")
     parser.add_argument(
         "--kernel",
         type=str,

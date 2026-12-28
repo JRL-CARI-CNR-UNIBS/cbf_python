@@ -211,6 +211,19 @@ def populate_controller_config(
     if "cbf_mode" in data:
         cfg.cbf_mode = str(data["cbf_mode"])
 
+    if "enable_deadline_fallback" in data:
+        cfg.enable_deadline_fallback = bool(data["enable_deadline_fallback"])
+    if "missed_cycle_v_r_bar" in data:
+        cfg.missed_cycle_v_r_bar = float(data["missed_cycle_v_r_bar"])
+    if "missed_cycle_v_h_bar" in data:
+        cfg.missed_cycle_v_h_bar = float(data["missed_cycle_v_h_bar"])
+    if "missed_cycle_a_r_bar" in data:
+        cfg.missed_cycle_a_r_bar = float(data["missed_cycle_a_r_bar"])
+    if "missed_cycle_a_h_bar" in data:
+        cfg.missed_cycle_a_h_bar = float(data["missed_cycle_a_h_bar"])
+    if "qp_deadline_s" in data:
+        cfg.qp_deadline_s = None if data["qp_deadline_s"] is None else float(data["qp_deadline_s"])
+
     if "Dq_max" in data:
         cfg.Dq_max = np.array(data["Dq_max"], dtype=np.float64)
     if "DDq_max" in data:

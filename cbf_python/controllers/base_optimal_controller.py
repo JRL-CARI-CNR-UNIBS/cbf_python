@@ -118,6 +118,14 @@ class ControllerConfig:
     cbf_uncertainty_mode: str = "dynamic"     # "dynamic" (Eq. 26-27), "none" (beta=0), or "static" (worst-case fixed)
     cbf_mode: str = "predictive"              # "predictive" (proposed), "ssm_cbf" (ISO meas vel), or "ssm_cbf_fixed" (ISO fixed v_h)
 
+    # Missed-cycle deadline fallback & robust margin (Section IV-G, Eq. 36-38)
+    enable_deadline_fallback: bool = True     # Activate Delta d_miss in barrier & runtime deadline fallback
+    missed_cycle_v_r_bar: float = 1.0         # Conservative robot-point speed bound [m/s]
+    missed_cycle_v_h_bar: float = 1.6         # Conservative human-point speed bound [m/s]
+    missed_cycle_a_r_bar: float = 2.5         # Conservative robot-point acceleration bound [m/s^2]
+    missed_cycle_a_h_bar: float = 4.5         # Conservative human-point acceleration bound [m/s^2]
+    qp_deadline_s: Optional[float] = None     # Real-time cycle budget [s]; None uses Tc
+
     @property
     def delta_H(self) -> float:
         """
@@ -153,28 +161,48 @@ class ControllerConfig:
 
     def compute_missed_cycle_margin(
         self,
-        v_r_bar: float = 1.0,
-        v_h_bar: float = 1.6,
-        a_r_bar: float = 2.5,
-        a_h_bar: float = 4.5,
+        v_r_bar: Optional[float] = None,
+        v_h_bar: Optional[float] = None,
+        a_r_bar: Optional[float] = None,
+        a_h_bar: Optional[float] = None,
     ) -> float:
         """
         Compute additional distance margin Delta d_miss to absorb a single zero-order hold cycle.
         """
-        return (v_r_bar + v_h_bar) * self.Tc + 0.5 * (a_r_bar + a_h_bar) * (self.Tc ** 2)
+        vr = self.missed_cycle_v_r_bar if v_r_bar is None else float(v_r_bar)
+        vh = self.missed_cycle_v_h_bar if v_h_bar is None else float(v_h_bar)
+        ar = self.missed_cycle_a_r_bar if a_r_bar is None else float(a_r_bar)
+        ah = self.missed_cycle_a_h_bar if a_h_bar is None else float(a_h_bar)
+        return (vr + vh) * self.Tc + 0.5 * (ar + ah) * (self.Tc ** 2)
 
     def compute_robust_margin(
         self,
-        v_r_bar: float = 1.0,
-        v_h_bar: float = 1.6,
-        a_r_bar: float = 2.5,
-        a_h_bar: float = 4.5,
+        v_r_bar: Optional[float] = None,
+        v_h_bar: Optional[float] = None,
+        a_r_bar: Optional[float] = None,
+        a_h_bar: Optional[float] = None,
     ) -> float:
         """
         Compute total robust clearance threshold C^rob = C_0 + Delta d_miss.
         """
         margin = self.C_0 if self.C_0 is not None else self.C
-        return margin + self.compute_missed_cycle_margin(v_r_bar, v_h_bar, a_r_bar, a_h_bar)
+        return float(margin + self.compute_missed_cycle_margin(v_r_bar, v_h_bar, a_r_bar, a_h_bar))
+
+    @property
+    def missed_cycle_margin(self) -> float:
+        """Active missed-cycle margin Delta d_miss (0.0 when enable_deadline_fallback is False)."""
+        return float(self.compute_missed_cycle_margin()) if self.enable_deadline_fallback else 0.0
+
+    @property
+    def effective_C0(self) -> float:
+        """Effective barrier clearance threshold: C_0 + Delta d_miss (when deadline fallback is enabled)."""
+        base_c = self.C_0 if self.C_0 is not None else self.C
+        return float(base_c + self.missed_cycle_margin)
+
+    @property
+    def effective_qp_deadline_s(self) -> float:
+        """Active real-time cycle budget [s] used for runtime deadline-overrun detection."""
+        return float(self.Tc if self.qp_deadline_s is None else self.qp_deadline_s)
 
     def __str__(self) -> str:
         """Return formatted string representation of controller configuration."""
@@ -203,6 +231,12 @@ class ControllerConfig:
             f"  DDtraj_time_max : {self.DDtrajectory_time_max}\n"
             f"  use_soft_tube   : {self.use_soft_tube}\n"
             f"  lambda_tube     : {self.lambda_tube}\n\n"
+            "  -- Missed-Cycle Deadline Fallback --\n"
+            f"  enable_deadline_fallback: {self.enable_deadline_fallback}\n"
+            f"  missed_cycle_bounds     : v_r={self.missed_cycle_v_r_bar}, v_h={self.missed_cycle_v_h_bar}, "
+            f"a_r={self.missed_cycle_a_r_bar}, a_h={self.missed_cycle_a_h_bar}\n"
+            f"  missed_cycle_margin     : {self.missed_cycle_margin:.6f} m (effective_C0={self.effective_C0:.6f} m)\n"
+            f"  qp_deadline_s           : {self.effective_qp_deadline_s}\n\n"
             "  -- Robot Frames --\n"
             f"  prefix          : '{self.prefix}'\n"
             f"  tool_frame      : '{self.tool_frame}'\n"
@@ -379,6 +413,7 @@ class BCFOptimalController:
         nominal_Dq: np.ndarray,
         nominal_DDq: np.ndarray,
         deadline_missed: bool = False,
+        step_start_time: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Execute one discrete control loop iteration.
@@ -391,10 +426,13 @@ class BCFOptimalController:
             nominal_Dq: Desired trajectory joint velocity reference
             nominal_DDq: Desired trajectory joint acceleration reference
             deadline_missed: Boolean flag indicating if solver execution timed out
+            step_start_time: Optional perf_counter() timestamp of control-loop start for runtime deadline checks
 
         Returns:
             Dictionary containing commanded kinematics, safety margins, and diagnostic metrics.
         """
+        t_step_start = time.perf_counter() if step_start_time is None else float(step_start_time)
+        deadline_s = cfg_dl if (cfg_dl := self.cfg.effective_qp_deadline_s) > 0.0 else self.cfg.Tc
         test_unfeasible = 0
         cfg, Tc, nq = self.cfg, self.cfg.Tc, self.model.nq
 
@@ -477,11 +515,12 @@ class BCFOptimalController:
         uncertainty_mode_id = _UNCERTAINTY_MODE_MAP[mode_str]
 
         # Assemble QP constraints and cost parts in-place
-        margin_C0 = cfg.C_0 if getattr(cfg, "C_0", None) is not None else cfg.C
+        base_C0 = cfg.C_0 if getattr(cfg, "C_0", None) is not None else cfg.C
+        margin_C0 = cfg.effective_C0
         if ssm_cbf_mode != 0:
             # Classical SSM-CBF baseline always uses the constant worst-case static margin
             uncertainty_mode_id = 2
-            delta_H_arg = max(0.0, cfg.effective_ssm_margin - margin_C0)
+            delta_H_arg = max(0.0, cfg.effective_ssm_margin - base_C0)
         else:
             delta_H_arg = cfg.static_robust_margin if uncertainty_mode_id == 2 else getattr(cfg, "delta_H", 0.0)
         sigma_psi = np.array([cfg.sigma_p, 0.0, cfg.sigma_v, cfg.sigma_a], dtype=np.float64)
@@ -542,43 +581,41 @@ class BCFOptimalController:
         qp_solve_ms = 0.0
 
         # --------------------------------------------------------
-        # QP Solution & Safety Fallback Logic
+        # QP Solution & Safety Fallback Logic (Section IV-G, Eq. 35-38)
         # --------------------------------------------------------
-        if deadline_missed:
-            self.N_miss += 1
-            if self.N_miss == 1:
-                # One missed control cycle: maintain previous valid command (zero-order hold)
-                u = self.u_prev.copy()
-            else:
-                # Multiple consecutive missed deadlines: apply deterministic emergency braking
-                u[:nq] = np.clip(-self.dq / Tc, -cfg.DDq_max, cfg.DDq_max)
-                u[nq] = -self.Dtrajectory_time / Tc
-                if cfg.use_soft_tube:
-                    u[nq + 1:] = 0.0
-                self.u_prev = u.copy()
-            test_unfeasible = 1
-            self.unfeasible_cnt = "UNFEASIBLE"
-            self.qp_scaling = 0.0
-        else:
+        effective_deadline_missed = bool(deadline_missed)
+        if (
+            not effective_deadline_missed
+            and cfg.enable_deadline_fallback
+            and (time.perf_counter() - t_step_start) > deadline_s
+        ):
+            effective_deadline_missed = True
+
+        if not effective_deadline_missed:
             qp_t0 = time.perf_counter()
             try:
                 # Solve strictly convex QP via Goldfarb-Idnani dual active-set method
-                u, _f, _xu, _iters, lagrangian, iact = quadprog.solve_qp(P, b, A.T, c, 0)
+                u_cand, _f, _xu, _iters, lagrangian, iact = quadprog.solve_qp(P, b, A.T, c, 0)
                 qp_solve_ms = (time.perf_counter() - qp_t0) * 1000.0
-                self.N_miss = 0
-                self.u_prev = u.copy()
-                if not self.check_delta:
-                    self.unfeasible_cnt = "FEASIBLE"
-                # Extract exact CBF active-set indicator (iact is 1-based; lagrangian is 0-based by row)
-                if self.useCbf and len(iact) > 0:
-                    for act_idx_1based in iact:
-                        row_idx = int(act_idx_1based) - 1
-                        if row_idx >= self.base_constraints and row_idx < row:
-                            dual_val = float(lagrangian[row_idx])
-                            if dual_val > 1e-9:
-                                cbf_active = 1.0
-                                if dual_val > cbf_dual_max:
-                                    cbf_dual_max = dual_val
+                if cfg.enable_deadline_fallback and (time.perf_counter() - t_step_start) > deadline_s:
+                    # Late QP solution discarded -> fall back to Eq. (36)
+                    effective_deadline_missed = True
+                else:
+                    u = u_cand
+                    self.N_miss = 0
+                    self.u_prev = u.copy()
+                    if not self.check_delta:
+                        self.unfeasible_cnt = "FEASIBLE"
+                    # Extract exact CBF active-set indicator (iact is 1-based; lagrangian is 0-based by row)
+                    if self.useCbf and len(iact) > 0:
+                        for act_idx_1based in iact:
+                            row_idx = int(act_idx_1based) - 1
+                            if row_idx >= self.base_constraints and row_idx < row:
+                                dual_val = float(lagrangian[row_idx])
+                                if dual_val > 1e-9:
+                                    cbf_active = 1.0
+                                    if dual_val > cbf_dual_max:
+                                        cbf_dual_max = dual_val
             except ValueError as err:
                 qp_solve_ms = (time.perf_counter() - qp_t0) * 1000.0
                 if "constraints are inconsistent" in str(err):
@@ -594,6 +631,24 @@ class BCFOptimalController:
                     self.qp_scaling = 0.0
                 else:
                     raise
+
+        if effective_deadline_missed:
+            cbf_active = 0.0
+            cbf_dual_max = 0.0
+            self.N_miss += 1
+            if self.N_miss == 1:
+                # Single missed control cycle: zero-order hold u_{k-1} (absorbed by Delta d_miss)
+                u = self.u_prev.copy()
+            else:
+                # Multiple consecutive missed deadlines: deterministic deadbeat braking u^bk
+                u[:nq] = np.clip(-self.dq / Tc, -cfg.DDq_max, cfg.DDq_max)
+                u[nq] = -self.Dtrajectory_time / Tc
+                if cfg.use_soft_tube:
+                    u[nq + 1:] = 0.0
+                self.u_prev = u.copy()
+                test_unfeasible = 1
+                self.unfeasible_cnt = "UNFEASIBLE"
+                self.qp_scaling = 0.0
 
         # Extract optimized control variables
         self.ddq = u[:nq]
@@ -622,8 +677,8 @@ class BCFOptimalController:
         # --------------------------------------------------------
         # Tube Recovery Strategy
         # --------------------------------------------------------
-        if test_unfeasible == 1:
-            # During emergency braking, dynamically expand temporary tube if excursion occurs
+        if test_unfeasible == 1 or (effective_deadline_missed and self.N_miss == 1):
+            # During emergency braking (or if a single ZOH hold exits the tube), expand temporary tube
             for i in range(nq):
                 if expected_trj_err[i] > cfg.delta_q_max[i]:
                     self.delta_q_max[i] = expected_trj_err[i]
@@ -663,7 +718,8 @@ class BCFOptimalController:
             "trajectory_error": float(trajectory_err),
             "cart_traj_error": float(cart_traj_error),
             "max_tube_ratio": float(max_tube_ratio),
-            "deadline_missed": float(1.0 if deadline_missed else 0.0),
+            "deadline_missed": float(1.0 if effective_deadline_missed else 0.0),
+            "effective_C0": float(margin_C0),
             "Tbt_nominal": Tbt_nominal,
             "obs_pos": obs_pos,
             "q": self.q.copy(),
@@ -732,7 +788,7 @@ class BCFOptimalController:
             Jlins[i, :, :] = J[:3, :]
             dJlins[i, :, :] = dJ[:3, :]
 
-        margin_C0 = cfg.C_0 if getattr(cfg, "C_0", None) is not None else cfg.C
+        margin_C0 = cfg.effective_C0
         sigma_psi = np.array([cfg.sigma_p, 0.0, cfg.sigma_v, cfg.sigma_a], dtype=np.float64)
         dummy_A = np.zeros((1, self.n_vars), dtype=np.float64)
         dummy_c = np.zeros(1, dtype=np.float64)

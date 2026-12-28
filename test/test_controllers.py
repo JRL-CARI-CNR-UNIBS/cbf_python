@@ -748,3 +748,113 @@ def test_classical_ssm_cbf_controller_modes(model_wrapper):
         assert np.isclose(out["robust_margin"], expected_static_margin, atol=1e-9)
 
 
+def test_missed_cycle_margin_active_and_toggle(model_wrapper):
+    """Verify enable_deadline_fallback toggles Delta d_miss in both step() and evaluate_clearance_metrics()."""
+    obs_p = np.array([[0.8, 0.2, 0.6]])
+    obs_v = np.array([[-0.1, 0.0, 0.0]])
+    obs_a = np.zeros((1, 3))
+
+    def _run(enabled: bool):
+        cfg = ControllerConfig(
+            Tc=0.002,
+            C_0=0.10,
+            use_capsules=True,
+            robot_capsule_radius=0.025,
+            human_capsule_radius=0.025,
+            enable_deadline_fallback=enabled,
+            missed_cycle_v_r_bar=1.0,
+            missed_cycle_v_h_bar=1.6,
+            missed_cycle_a_r_bar=2.5,
+            missed_cycle_a_h_bar=4.5,
+        )
+        cfg.lambda_pos = 2000.0
+        cfg.lambda_vel = 1.0
+        cfg.lambda_scaling = 20.0
+        cfg.lambda_acc = 1e-10
+        cfg.gamma = 5.0
+        ctrl = BCFOptimalController(model_wrapper=model_wrapper, cfg=cfg, useCbf=True, keypoint_to_log=-1)
+        ctrl.reset_state(HOME)
+        clr = ctrl.evaluate_clearance_metrics(ctrl.q, ctrl.dq, ctrl.ddq, obs_p, obs_v, obs_a)
+        out = ctrl.step(
+            obs_pos=obs_p, obs_vel=obs_v, obs_acc=obs_a,
+            nominal_q=HOME, nominal_Dq=np.zeros(6), nominal_DDq=np.zeros(6),
+        )
+        return cfg, clr, out
+
+    cfg_on, clr_on, out_on = _run(True)
+    cfg_off, clr_off, out_off = _run(False)
+
+    d_miss = cfg_on.compute_missed_cycle_margin()
+    assert np.isclose(d_miss, 0.005214, atol=1e-9)
+    assert np.isclose(out_on["effective_C0"], cfg_on.C_0 + d_miss, atol=1e-12)
+    assert np.isclose(out_off["effective_C0"], cfg_off.C_0, atol=1e-12)
+    assert np.isclose(out_on["h_min"], out_off["h_min"] - d_miss, atol=1e-9)
+    assert np.isclose(clr_on["h_min"], out_on["h_min"], atol=1e-9)
+    assert np.isclose(clr_off["h_min"], out_off["h_min"], atol=1e-9)
+
+
+def test_runtime_deadline_overrun_detection_and_recovery(model_wrapper):
+    """Verify runtime step_start_time deadline overrun triggers ZOH (N_miss=1) then braking (N_miss>1)."""
+    import time
+
+    cfg = ControllerConfig(Tc=0.002, enable_deadline_fallback=True)
+    ctrl = BCFOptimalController(model_wrapper=model_wrapper, cfg=cfg, useCbf=False)
+    ctrl.reset_state(HOME)
+
+    # Normal on-time step
+    out0 = ctrl.step(
+        obs_pos=np.empty((0, 3)), obs_vel=np.empty((0, 3)), obs_acc=np.empty((0, 3)),
+        nominal_q=HOME, nominal_Dq=np.zeros(6), nominal_DDq=np.zeros(6),
+        step_start_time=time.perf_counter(),
+    )
+    assert out0["deadline_missed"] == 0.0
+    assert ctrl.N_miss == 0
+    u_prev = ctrl.u_prev.copy()
+
+    # 1st runtime overrun (stale step_start_time): ZOH hold without forcing UNFEASIBLE
+    out1 = ctrl.step(
+        obs_pos=np.empty((0, 3)), obs_vel=np.empty((0, 3)), obs_acc=np.empty((0, 3)),
+        nominal_q=HOME, nominal_Dq=np.zeros(6), nominal_DDq=np.zeros(6),
+        step_start_time=time.perf_counter() - 0.010,
+    )
+    assert out1["deadline_missed"] == 1.0
+    assert ctrl.N_miss == 1
+    assert np.allclose(out1["ddq"], u_prev[:ctrl.nq])
+    assert out1["unfeasible"] == "FEASIBLE"
+
+    # 2nd consecutive runtime overrun: deterministic deadbeat braking + UNFEASIBLE
+    dq_before = ctrl.dq.copy()
+    out2 = ctrl.step(
+        obs_pos=np.empty((0, 3)), obs_vel=np.empty((0, 3)), obs_acc=np.empty((0, 3)),
+        nominal_q=HOME, nominal_Dq=np.zeros(6), nominal_DDq=np.zeros(6),
+        step_start_time=time.perf_counter() - 0.010,
+    )
+    assert out2["deadline_missed"] == 1.0
+    assert ctrl.N_miss == 2
+    assert out2["unfeasible"] == "UNFEASIBLE"
+    expected_braking = np.clip(-dq_before / cfg.Tc, -cfg.DDq_max, cfg.DDq_max)
+    assert np.allclose(out2["ddq"], expected_braking)
+
+    # Next on-time step resets N_miss to 0
+    out3 = ctrl.step(
+        obs_pos=np.empty((0, 3)), obs_vel=np.empty((0, 3)), obs_acc=np.empty((0, 3)),
+        nominal_q=HOME, nominal_Dq=np.zeros(6), nominal_DDq=np.zeros(6),
+        step_start_time=time.perf_counter(),
+    )
+    assert out3["deadline_missed"] == 0.0
+    assert ctrl.N_miss == 0
+
+    # When enable_deadline_fallback=False, stale step_start_time does NOT trigger fallback
+    cfg_off = ControllerConfig(Tc=0.002, enable_deadline_fallback=False)
+    ctrl_off = BCFOptimalController(model_wrapper=model_wrapper, cfg=cfg_off, useCbf=False)
+    ctrl_off.reset_state(HOME)
+    out_off = ctrl_off.step(
+        obs_pos=np.empty((0, 3)), obs_vel=np.empty((0, 3)), obs_acc=np.empty((0, 3)),
+        nominal_q=HOME, nominal_Dq=np.zeros(6), nominal_DDq=np.zeros(6),
+        step_start_time=time.perf_counter() - 0.010,
+    )
+    assert out_off["deadline_missed"] == 0.0
+    assert ctrl_off.N_miss == 0
+    assert out_off["unfeasible"] == "FEASIBLE"
+
+
