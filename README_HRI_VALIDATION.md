@@ -20,8 +20,8 @@ All safety controllers share the **same capsule geometry, `C_0`, `Tr`, `a_s`, an
 | **`SSM-CBF`** | `--controller ssm_cbf` | Classical ISO 10218-2 barrier (`a_h ≡ 0`, monitored `v_h∥`, constant worst-case margin `C_ssm`) inside the same task-scaling QP. | Yes | Yes |
 | **`SSM-MeasVel`** | `--controller ssm_meas_vel` | Classical ISO 10218-2 Eq. (2) velocity scaling with monitored `v_h∥` and constant worst-case margin `C_ssm`. | Yes | Yes |
 | **`SSM-Fixed`** | `--controller ssm` | Legacy ISO 10218-2 Eq. (2) velocity scaling assuming constant `v̂_h = 1.6 m/s` and constant `C_ssm`. | Yes (ref row) | Optional |
-| **`Pred-CBF (β=0)`** | `--controller optimal --uncertainty-mode none` | Ablation A: predictive CBF with uncertainty tightening removed. | Yes | **Blocked (unsafe)** |
-| **`Pred-CBF (Static Δ)`** | `--controller optimal --uncertainty-mode static` | Ablation B: predictive CBF with constant worst-case margin `β σ_eff(T̄_f)`. | Yes | Optional |
+| **`Untightened-CBF`** | `--controller optimal --uncertainty-mode none` | Ablation A: predictive CBF with uncertainty tightening removed. | Yes | **Blocked (unsafe)** |
+| **`Static-Margin-CBF`** | `--controller optimal --uncertainty-mode static` | Ablation B: predictive CBF with constant worst-case margin `β σ_eff(T̄_f)`. | Yes | Optional |
 | **`Nominal`** | `--controller nominal` | Unfiltered reference trajectory (no human awareness). Used solely as a 1-sentence dataset hazard check. | Yes (check only) | **Blocked (unsafe)** |
 
 ### Experiment Descriptions (Robot Trajectory, Operator Motion, and Purpose)
@@ -116,6 +116,7 @@ When `run_hri_validation.py` or `record_blind_human.py` runs (and `DISPLAY` is s
 1. **Reach phase:** Displays the colored square marker image (`1`–`6`) matching the physical marker on the table.
 2. **Retreat phase:** Once the operator's **left hand keypoint** (`LEFT_WRIST`, ZED `BODY_18` index `7`) dwells inside the axis-aligned detection box (`±human_arrival_tol_x_m = ±0.20 m`, `±human_arrival_tol_y_m = ±0.08 m`, `±human_arrival_tol_z_m = ±0.25 m`) for `human_arrival_dwell_s = 0.10 s` (plus `2.5 s` hold in `exp2c_intrusion`) without single-step tracking jumps above `human_arrival_max_jump_m = 0.35 m`, the monitor switches to a bold black-on-white **`RETREAT`** screen until all tracked keypoints withdraw behind the workbench (`x >= human_retreat_x_m = 0.60 m` for `human_retreat_dwell_s = 0.30 s`), then immediately cues the next station.
    - *Safety controller note:* Only **station-arrival detection** is restricted to keypoint `7` (`LEFT_WRIST`). All safety controllers (`optimal`, `ssm_cbf`, `ssm_meas_vel`, `ssm`) monitor **all** valid tracked human keypoints returned by `bridge.getObstacles()`, and robot goal / shared-goal tolerances remain spherical.
+   - *Offline simulation note:* In offline CSV replay runs (`exp1_blind_replay` or any experiment run with `--sim`), both the operator cueing state machine and the fullscreen cue monitor are automatically skipped.
 
 Display flags:
 - `--windowed-display`: Show the cue window in a `960×720` window instead of fullscreen.
@@ -208,25 +209,25 @@ Runs safely offline with zero hardware risk and exact repeatability across all m
 
 ```bash
 # 1. Proposed (predictive Robust CBF, dynamic beta*sigma_eff(tau*))
-python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller optimal --uncertainty-mode dynamic --csv "$CSV" --no-viz
+python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller optimal --uncertainty-mode dynamic  --no-viz
 
 # 2. Classical ISO 10218 SSM-CBF (monitored v_h, a_h=0, static margin, same QP)
-python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller ssm_cbf --csv "$CSV" --no-viz
+python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller ssm_cbf  --no-viz
 
 # 3. Classical ISO 10218-2 SSM velocity scaling (monitored v_h, static margin)
-python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller ssm_meas_vel --csv "$CSV" --no-viz
+python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller ssm_meas_vel  --no-viz
 
 # 4. Legacy ISO 10218-2 SSM velocity scaling (constant v_h = 1.6 m/s, static margin)
-python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller ssm --csv "$CSV" --no-viz
+python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller ssm  --no-viz
 
 # 5. Ablation A: Predictive CBF with NO uncertainty tightening (beta = 0, offline only)
-python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller optimal --uncertainty-mode none --csv "$CSV" --no-viz
+python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller optimal --uncertainty-mode none --no-viz
 
 # 6. Ablation B: Predictive CBF with constant worst-case margin (static beta*sigma_eff(T_f_bar))
-python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller optimal --uncertainty-mode static --csv "$CSV" --no-viz
+python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller optimal --uncertainty-mode static  --no-viz
 
 # 7. Dataset sanity check: Unfiltered Nominal (offline only, NOT a competing method)
-python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller nominal --csv "$CSV" --no-viz
+python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller nominal  --no-viz
 ```
 
 *(Optional: you can also run `--controller ssm_cbf_fixed` for constant-`v_h` SSM-CBF inside the QP.)*

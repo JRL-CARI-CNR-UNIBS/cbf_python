@@ -412,6 +412,7 @@ class WaypointTaskManager:
         dq_max: np.ndarray,
         ddq_max: np.ndarray,
         seed_override: Optional[int] = None,
+        enable_operator_cueing: bool = True,
     ) -> None:
         self.experiment_name = experiment_name
         self.stations = stations
@@ -420,6 +421,7 @@ class WaypointTaskManager:
         self.tm_cfg = dict(tm_cfg)
         self.dq_max = np.asarray(dq_max, dtype=np.float64)
         self.ddq_max = np.asarray(ddq_max, dtype=np.float64)
+        self.enable_operator_cueing = bool(enable_operator_cueing)
 
         # Deterministic PRNG so identical seeds reproduce the exact same station
         # sequence when comparing different controllers or parameter sets.
@@ -535,6 +537,19 @@ class WaypointTaskManager:
         right_pts = [n for n in self.station_names if self.stations[n].zone == "right"]
         others = [n for n in self.station_names if n != from_station] or self.station_names
 
+        if not self.enable_operator_cueing:
+            if desired == "crossing":
+                from_zone = self.stations[from_station].zone
+                if from_zone == "left":
+                    pool = right_pts
+                elif from_zone == "right":
+                    pool = left_pts
+                else:
+                    pool = left_pts + right_pts
+                choices = [n for n in pool if n != from_station] or others
+                return str(self.rng.choice(choices))
+            return str(self.rng.choice(others))
+
         if desired == "shared" and self.h_goal != from_station:
             return self.h_goal
 
@@ -560,6 +575,34 @@ class WaypointTaskManager:
 
     def initialize_first_segment(self, q_current: np.ndarray) -> Tuple[SegmentedJointTrap, float, str]:
         """Select initial (P_r, P_h) targets and plan the first segment from q_current."""
+        if not self.enable_operator_cueing:
+            if self.experiment_name in ("exp2a_disjoint", "exp2b_crossing", "exp2c_intrusion", "exp2d_redirection"):
+                default_cyc = ["P1", "P6"] if self.experiment_name == "exp2d_redirection" else ["P1", "P2"]
+                r_cyc = list(self.exp_cfg.get("robot_cycle", default_cyc))
+                self._r_cycle_idx = 0
+                self.r_goal = r_cyc[0]
+            else:
+                self.r_goal = str(self.rng.choice(self.station_names))
+            self.r_start = "HOME"
+            self.h_goal = "CSV"
+            self.human_phase = "REPLAY"
+            self.scenario_class = "replay"
+            self._redir_triggered = False
+            self._r_lookahead_idx = 0
+            self.r_next = self._select_next_robot_station(self.r_goal)
+            self._human_dwell_s = 0.0
+            self._retreat_dwell_s = 0.0
+            self._last_hand_pos = None
+            self.planner, self.T_nom, self.T_total = self.plan_rolling_segment(
+                q_current,
+                self.stations[self.r_goal].q_rad,
+                self.stations[self.r_next].q_rad,
+            )
+            self.last_switch_was_continuous = False
+            self.last_switch_time_shift = 0.0
+            self._reset_episode_accumulators()
+            return self.planner, self.T_nom, ""
+
         if self.experiment_name in ("exp2a_disjoint", "exp2b_crossing", "exp2c_intrusion"):
             r_cyc = list(self.exp_cfg.get("robot_cycle", ["P1", "P2"]))
             h_cyc = list(self.exp_cfg.get("human_cycle", ["P5", "P6"]))
@@ -601,7 +644,9 @@ class WaypointTaskManager:
         return self.planner, self.T_nom, cue_msg
 
     def current_display_cue(self) -> str:
-        """Return the cue string currently shown on the operator monitor ('P1'..'P6' or 'RETREAT')."""
+        """Return the cue string currently shown on the operator monitor ('P1'..'P6', 'RETREAT', or 'NONE')."""
+        if not self.enable_operator_cueing:
+            return "NONE"
         return "RETREAT" if self.human_phase == "RETREAT" else self.h_goal
 
     def format_human_cue(self) -> str:
@@ -618,6 +663,8 @@ class WaypointTaskManager:
 
     def _classify_pair(self, r_start: str, r_goal: str, h_goal: str) -> str:
         """Classify (robot_segment, human_target) geometry along the workbench y-axis."""
+        if h_goal not in self.stations:
+            return "replay"
         if r_goal == h_goal:
             return "shared"
         if r_start not in self.stations:
@@ -820,110 +867,112 @@ class WaypointTaskManager:
         if unfeasible_status != "FEASIBLE":
             self._ep_unfeasible_steps += 1
 
-        # 1. Sudden redirection trigger (Exp 2D): cue human to cut across once robot passes y_trig
+        # 1. Sudden redirection trigger & 2. human REACH -> RETREAT -> REACH cueing
+        #    (skipped entirely in offline CSV replay / simulation mode)
         human_cue: Optional[str] = None
-        if self.experiment_name == "exp2d_redirection" and not self._redir_triggered:
-            trig_y = float(self.exp_cfg.get("redirect_trigger_y", -0.25))
-            if self.r_goal == "P6" and ee_pos[1] >= trig_y:
-                self._redir_triggered = True
-                self.human_phase = "REACH"
-                self._human_dwell_s = 0.0
-                self._retreat_dwell_s = 0.0
-                self._last_hand_pos = None
-                self.h_goal = str(self.exp_cfg.get("human_redirect", "P3"))
-                human_cue = f"[REDIRECTION TRIGGER y={ee_pos[1]:+.2f}m] " + self.format_human_cue()
-                self.last_events.append({
-                    "event_type": "REDIRECTION_TRIGGER",
-                    "r_start": self.r_start,
-                    "r_goal": self.r_goal,
-                    "h_goal": self.h_goal,
-                    "human_phase": self.human_phase,
-                    "detail": f"y={ee_pos[1]:+.3f}",
-                })
-
-        # 2. Automatic human REACH -> RETREAT -> next REACH cycle from live/replayed keypoints
-        valid_mask = (
-            np.all(np.isfinite(obs_pos), axis=1)
-            if (obs_pos is not None and obs_pos.size > 0)
-            else np.zeros(0, dtype=bool)
-        )
-        valid_pts = obs_pos[valid_mask] if np.any(valid_mask) else np.zeros((0, 3), dtype=float)
-
-        if self.human_phase == "REACH":
-            h_xyz = self.stations[self.h_goal].xyz
-            if human_hand_pos is not None:
-                hand_pts = _finite_points(human_hand_pos)
-            else:
-                hand_pts = extract_keypoint_positions(obs_pos, self.human_arrival_kp_idx)
-
-            human_at_goal = False
-            jumped = False
-            if hand_pts.shape[0] > 0:
-                deltas = np.abs(hand_pts - h_xyz[None, :])
-                inside_mask = np.all(deltas <= self.human_arr_tol_xyz[None, :], axis=1)
-                if np.any(inside_mask):
-                    norm_d = np.max(deltas / self.human_arr_tol_xyz[None, :], axis=1)
-                    inside_idx = np.flatnonzero(inside_mask)
-                    best_i = int(inside_idx[int(np.argmin(norm_d[inside_idx]))])
-                    closest_hand = hand_pts[best_i]
-                    human_at_goal = True
-                else:
-                    dists = np.linalg.norm(hand_pts - h_xyz[None, :], axis=1)
-                    best_i = int(np.argmin(dists))
-                    closest_hand = hand_pts[best_i]
-                if self._last_hand_pos is not None and self.human_arrival_max_jump_m > 0.0:
-                    if float(np.linalg.norm(closest_hand - self._last_hand_pos)) > self.human_arrival_max_jump_m:
-                        jumped = True
-                self._last_hand_pos = closest_hand.copy()
-            else:
-                self._last_hand_pos = None
-
-            if human_at_goal:
-                if jumped:
-                    self._human_dwell_s = 0.0
-                else:
-                    self._human_dwell_s += dt
-                # Exp 2C intentionally adds a 2.5 s hold on the shared target before withdrawing
-                hold_req = float(self.exp_cfg.get("human_hold_s", 0.0)) if self.experiment_name == "exp2c_intrusion" else 0.0
-                if self._human_dwell_s >= self.human_arr_dwell + hold_req:
+        if self.enable_operator_cueing:
+            if self.experiment_name == "exp2d_redirection" and not self._redir_triggered:
+                trig_y = float(self.exp_cfg.get("redirect_trigger_y", -0.25))
+                if self.r_goal == "P6" and ee_pos[1] >= trig_y:
+                    self._redir_triggered = True
+                    self.human_phase = "REACH"
                     self._human_dwell_s = 0.0
                     self._retreat_dwell_s = 0.0
                     self._last_hand_pos = None
-                    self.human_phase = "RETREAT"
-                    human_cue = self.format_retreat_cue()
+                    self.h_goal = str(self.exp_cfg.get("human_redirect", "P3"))
+                    human_cue = f"[REDIRECTION TRIGGER y={ee_pos[1]:+.2f}m] " + self.format_human_cue()
                     self.last_events.append({
-                        "event_type": "HUMAN_RETREAT_CUE",
+                        "event_type": "REDIRECTION_TRIGGER",
                         "r_start": self.r_start,
                         "r_goal": self.r_goal,
                         "h_goal": self.h_goal,
                         "human_phase": self.human_phase,
-                        "detail": "",
+                        "detail": f"y={ee_pos[1]:+.3f}",
                     })
-            else:
-                self._human_dwell_s = 0.0
-        else:
-            self._last_hand_pos = None
-            # RETREAT phase: wait until all tracked keypoints withdraw behind human_retreat_x (x >= threshold)
-            human_retreated = (valid_pts.shape[0] == 0) or (
-                float(np.min(valid_pts[:, 0])) >= self.human_retreat_x
+
+            # 2. Automatic human REACH -> RETREAT -> next REACH cycle from live keypoints
+            valid_mask = (
+                np.all(np.isfinite(obs_pos), axis=1)
+                if (obs_pos is not None and obs_pos.size > 0)
+                else np.zeros(0, dtype=bool)
             )
-            if human_retreated:
-                self._retreat_dwell_s += dt
-                if self._retreat_dwell_s >= self.human_retreat_dwell:
-                    self._retreat_dwell_s = 0.0
+            valid_pts = obs_pos[valid_mask] if np.any(valid_mask) else np.zeros((0, 3), dtype=float)
+
+            if self.human_phase == "REACH":
+                h_xyz = self.stations[self.h_goal].xyz
+                if human_hand_pos is not None:
+                    hand_pts = _finite_points(human_hand_pos)
+                else:
+                    hand_pts = extract_keypoint_positions(obs_pos, self.human_arrival_kp_idx)
+
+                human_at_goal = False
+                jumped = False
+                if hand_pts.shape[0] > 0:
+                    deltas = np.abs(hand_pts - h_xyz[None, :])
+                    inside_mask = np.all(deltas <= self.human_arr_tol_xyz[None, :], axis=1)
+                    if np.any(inside_mask):
+                        norm_d = np.max(deltas / self.human_arr_tol_xyz[None, :], axis=1)
+                        inside_idx = np.flatnonzero(inside_mask)
+                        best_i = int(inside_idx[int(np.argmin(norm_d[inside_idx]))])
+                        closest_hand = hand_pts[best_i]
+                        human_at_goal = True
+                    else:
+                        dists = np.linalg.norm(hand_pts - h_xyz[None, :], axis=1)
+                        best_i = int(np.argmin(dists))
+                        closest_hand = hand_pts[best_i]
+                    if self._last_hand_pos is not None and self.human_arrival_max_jump_m > 0.0:
+                        if float(np.linalg.norm(closest_hand - self._last_hand_pos)) > self.human_arrival_max_jump_m:
+                            jumped = True
+                    self._last_hand_pos = closest_hand.copy()
+                else:
+                    self._last_hand_pos = None
+
+                if human_at_goal:
+                    if jumped:
+                        self._human_dwell_s = 0.0
+                    else:
+                        self._human_dwell_s += dt
+                    # Exp 2C intentionally adds a 2.5 s hold on the shared target before withdrawing
+                    hold_req = float(self.exp_cfg.get("human_hold_s", 0.0)) if self.experiment_name == "exp2c_intrusion" else 0.0
+                    if self._human_dwell_s >= self.human_arr_dwell + hold_req:
+                        self._human_dwell_s = 0.0
+                        self._retreat_dwell_s = 0.0
+                        self._last_hand_pos = None
+                        self.human_phase = "RETREAT"
+                        human_cue = self.format_retreat_cue()
+                        self.last_events.append({
+                            "event_type": "HUMAN_RETREAT_CUE",
+                            "r_start": self.r_start,
+                            "r_goal": self.r_goal,
+                            "h_goal": self.h_goal,
+                            "human_phase": self.human_phase,
+                            "detail": "",
+                        })
+                else:
                     self._human_dwell_s = 0.0
-                    self.human_phase = "REACH"
-                    human_cue = self._advance_human_target()
-                    self.last_events.append({
-                        "event_type": "HUMAN_REACH_CUE",
-                        "r_start": self.r_start,
-                        "r_goal": self.r_goal,
-                        "h_goal": self.h_goal,
-                        "human_phase": self.human_phase,
-                        "detail": "",
-                    })
             else:
-                self._retreat_dwell_s = 0.0
+                self._last_hand_pos = None
+                # RETREAT phase: wait until all tracked keypoints withdraw behind human_retreat_x (x >= threshold)
+                human_retreated = (valid_pts.shape[0] == 0) or (
+                    float(np.min(valid_pts[:, 0])) >= self.human_retreat_x
+                )
+                if human_retreated:
+                    self._retreat_dwell_s += dt
+                    if self._retreat_dwell_s >= self.human_retreat_dwell:
+                        self._retreat_dwell_s = 0.0
+                        self._human_dwell_s = 0.0
+                        self.human_phase = "REACH"
+                        human_cue = self._advance_human_target()
+                        self.last_events.append({
+                            "event_type": "HUMAN_REACH_CUE",
+                            "r_start": self.r_start,
+                            "r_goal": self.r_goal,
+                            "h_goal": self.h_goal,
+                            "human_phase": self.human_phase,
+                            "detail": "",
+                        })
+                else:
+                    self._retreat_dwell_s = 0.0
 
         # 3. Robot completion check via rolling trajectory progress (no resting settle gate)
         outcome: Optional[str] = None
@@ -948,7 +997,11 @@ class WaypointTaskManager:
                     if np.any(valid):
                         d_r = float(np.min(np.linalg.norm(obs_pos[valid] - r_xyz[None, :], axis=1)))
                         human_near_goal = d_r <= self.shared_goal_rad
-                outcome = "SHARED_GOAL_YIELD" if (self.r_goal == self.h_goal or human_near_goal) else "DEADLOCK"
+                outcome = (
+                    "SHARED_GOAL_YIELD"
+                    if ((self.enable_operator_cueing and self.r_goal == self.h_goal) or human_near_goal)
+                    else "DEADLOCK"
+                )
 
         if outcome is not None:
             completed_row = self._finalize_episode(outcome)
