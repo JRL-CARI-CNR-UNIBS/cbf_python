@@ -41,8 +41,10 @@ from cbf_python.controllers.kernels.numba_kernels import (
     build_free_forced_one_step,
     assemble_qp_inplace_diag,
     append_cbf_rows_loop_diag,
+    combine_qp_objective_inplace,
+    integrate_and_update_tube_inplace,
 )
-from cbf_python.controllers.velocity_scaling import compute_velocity_scaling_for_human_proximity
+from cbf_python.controllers.velocity_scaling import compute_velocity_scaling_from_jacobians
 
 
 _UNCERTAINTY_MODE_MAP: Dict[str, int] = {
@@ -259,6 +261,7 @@ class BCFOptimalController:
         self.model_wrapper = model_wrapper
         self.model = self.model_wrapper.model
         self.data = self.model.createData()
+        self._ssm_data = self.model.createData()
 
         self.useCbf = useCbf
 
@@ -362,6 +365,17 @@ class BCFOptimalController:
         self.A = np.zeros((self.n_constraints, self.n_vars), dtype=np.float64)
         self.c = np.zeros(self.n_constraints, dtype=np.float64)
 
+        # Preallocated contiguous buffers for zero-allocation 500 Hz step execution
+        nF = len(self.frames_ids)
+        self._P = np.zeros((self.n_vars, self.n_vars), dtype=np.float64)
+        self._b = np.zeros(self.n_vars, dtype=np.float64)
+        self._frames_p = np.zeros((nF, 3), dtype=np.float64)
+        self._frames_v = np.zeros((nF, 3), dtype=np.float64)
+        self._Jlins = np.zeros((nF, 3, nq), dtype=np.float64)
+        self._dJlins = np.zeros((nF, 3, nq), dtype=np.float64)
+        self._sigma_psi = np.zeros(4, dtype=np.float64)
+        self._empty_caps = np.empty((0, 2), dtype=np.int64)
+
         # State initialization
         self.reset_state(np.zeros(nq))
 
@@ -448,11 +462,10 @@ class BCFOptimalController:
         pin.computeForwardKinematicsDerivatives(self.model, self.data, self.q, self.dq, self.ddq)
         pin.updateFramePlacements(self.model, self.data)
 
-        nF = len(self.frames_ids)
-        frames_p = np.zeros((nF, 3), dtype=np.float64)
-        frames_v = np.zeros((nF, 3), dtype=np.float64)
-        Jlins = np.zeros((nF, 3, nq), dtype=np.float64)
-        dJlins = np.zeros((nF, 3, nq), dtype=np.float64)
+        frames_p = self._frames_p
+        frames_v = self._frames_v
+        Jlins = self._Jlins
+        dJlins = self._dJlins
 
         for i, f_id in enumerate(self.frames_ids):
             Tbt = self.data.oMf[f_id]
@@ -464,7 +477,7 @@ class BCFOptimalController:
             Jlins[i, :, :] = J[:3, :]
             dJlins[i, :, :] = dJ[:3, :]
 
-        # Velocity scaling evaluation
+        # Velocity scaling evaluation (reuses precomputed frame positions & linear Jacobians in Numba)
         if not self.check_delta:
             if not self.useCbf:
                 ssm_use_caps = (
@@ -472,19 +485,16 @@ class BCFOptimalController:
                     if cfg.ssm_use_capsules is None
                     else bool(cfg.ssm_use_capsules)
                 )
-                ref_scaling = compute_velocity_scaling_for_human_proximity(
-                    model=self.model,
-                    data=self.data,
-                    q=self.q,
-                    dq=self.dq,
-                    ddq=self.ddq,
-                    tool_frame_ids=self.frames_ids,
+                ref_scaling = compute_velocity_scaling_from_jacobians(
+                    frames_p=frames_p,
+                    Jlins=Jlins,
+                    nominal_Dq=nominal_Dq,
                     human_positions_world=obs_pos,
                     minimum_distance=cfg.effective_ssm_margin,
                     reaction_time=cfg.Tr,
                     max_deceleration=cfg.a_s,
                     human_max_speed=cfg.ssm_human_max_speed,
-                    capsule_segments=self.capsule_segments if ssm_use_caps else None,
+                    capsule_segments=self.capsule_segments if ssm_use_caps else self._empty_caps,
                     robot_capsule_radius=cfg.robot_capsule_radius,
                     human_capsule_radius=cfg.human_capsule_radius,
                     human_velocities_world=obs_vel,
@@ -523,7 +533,11 @@ class BCFOptimalController:
             delta_H_arg = max(0.0, cfg.effective_ssm_margin - base_C0)
         else:
             delta_H_arg = cfg.static_robust_margin if uncertainty_mode_id == 2 else getattr(cfg, "delta_H", 0.0)
-        sigma_psi = np.array([cfg.sigma_p, 0.0, cfg.sigma_v, cfg.sigma_a], dtype=np.float64)
+        sigma_psi = self._sigma_psi
+        sigma_psi[0] = cfg.sigma_p
+        sigma_psi[1] = 0.0
+        sigma_psi[2] = cfg.sigma_v
+        sigma_psi[3] = cfg.sigma_a
         DDtraj_max_eff = 0.0 if self.check_delta else cfg.DDtrajectory_time_max
 
         (
@@ -555,25 +569,18 @@ class BCFOptimalController:
         # Allow derived classes to modulate parameters dynamically
         self.update_parameters(h_min, d_min, vr_min - vh_min)
 
-        # Construct composite Hessian matrix and linear gradient vector
-        P = (
-            cfg.lambda_pos * self.P_pos
-            + cfg.lambda_vel * self.P_vel
-            + cfg.lambda_scaling * self.P_scaling
-            + cfg.lambda_acc * self.P_acc
-            + cfg.lambda_tube * self.P_tube
+        # Construct composite Hessian matrix and linear gradient vector in-place
+        combine_qp_objective_inplace(
+            self._P, self._b,
+            self.P_pos, self.P_vel, self.P_scaling, self.P_acc, self.P_tube,
+            self.b_pos, self.b_vel, self.b_scaling, self.b_acc,
+            float(cfg.lambda_pos), float(cfg.lambda_vel), float(cfg.lambda_scaling),
+            float(cfg.lambda_acc), float(cfg.lambda_tube),
         )
-        b = (
-            cfg.lambda_pos * self.b_pos
-            + cfg.lambda_vel * self.b_vel
-            + cfg.lambda_scaling * self.b_scaling
-            + cfg.lambda_acc * self.b_acc
-        )
-
-        P = np.ascontiguousarray(P, dtype=np.float64)
-        b = np.ascontiguousarray(b, dtype=np.float64)
-        A = np.ascontiguousarray(self.A, dtype=np.float64)
-        c = np.ascontiguousarray(self.c, dtype=np.float64)
+        P = self._P
+        b = self._b
+        A = self.A
+        c = self.c
 
         u = np.zeros(self.n_vars, dtype=np.float64)
         cbf_active = 0.0
@@ -656,47 +663,41 @@ class BCFOptimalController:
         if cfg.use_soft_tube:
             self.slack = u[nq + 1:].copy()
 
-        # Discrete-time state integration
-        self.q = self.q + self.dq * Tc + 0.5 * self.ddq * (Tc ** 2)
-        self.dq = self.dq + self.ddq * Tc
-        self.trajectory_time += self.Dtrajectory_time * Tc + 0.5 * self.DDtrajectory_time * (Tc ** 2)
-        self.Dtrajectory_time += self.DDtrajectory_time * Tc
+        # Discrete-time state integration & monotonic tube recovery (compiled Numba kernel)
+        expand_tube = (test_unfeasible == 1) or (effective_deadline_missed and self.N_miss == 1)
+        (
+            self.trajectory_time,
+            self.Dtrajectory_time,
+            max_tube_ratio,
+            self.check_delta,
+            recovery_state,
+        ) = integrate_and_update_tube_inplace(
+            self.q,
+            self.dq,
+            self.ddq,
+            nominal_q,
+            cfg.delta_q_max,
+            self.delta_q_max,
+            Tc,
+            self.trajectory_time,
+            self.Dtrajectory_time,
+            self.DDtrajectory_time,
+            expand_tube,
+            self.check_delta,
+        )
         self.t += Tc
+        if recovery_state == 1:
+            self.unfeasible_cnt = "FEASIBLE"
+        elif recovery_state == 2:
+            self.unfeasible_cnt = "RECOVERING"
 
         pin.framesForwardKinematics(self.model, self.data, self.q)
         Tbt_new = self.data.oMf[self.tool_frame_id]
         frames_p[-1, :] = Tbt_new.translation
         twist = pin.getFrameVelocity(self.model, self.data, self.tool_frame_id, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED)
         frames_v[-1, :] = twist.linear
-        expected_trj_err = np.abs(self.q - nominal_q)
         # Cartesian tracking error evaluated at updated end-effector pose vs nominal pose
         cart_traj_error = float(np.linalg.norm(Tbt_new.translation - Tbt_nominal.translation))
-        # Ratio against the nominal configured joint-space tube bounds (values > 1 indicate excursion)
-        max_tube_ratio = float(np.max(expected_trj_err / np.maximum(cfg.delta_q_max, 1e-9)))
-
-        # --------------------------------------------------------
-        # Tube Recovery Strategy
-        # --------------------------------------------------------
-        if test_unfeasible == 1 or (effective_deadline_missed and self.N_miss == 1):
-            # During emergency braking (or if a single ZOH hold exits the tube), expand temporary tube
-            for i in range(nq):
-                if expected_trj_err[i] > cfg.delta_q_max[i]:
-                    self.delta_q_max[i] = expected_trj_err[i]
-                    self.check_delta = True
-        elif self.check_delta:
-            # Recovery phase: contract temporary tube monotonically back toward nominal bound
-            for i in range(nq):
-                self.delta_q_max[i] = max(
-                    cfg.delta_q_max[i],
-                    min(self.delta_q_max[i], expected_trj_err[i]),
-                )
-            # Recovery terminates once actual tracking error returns within nominal bound
-            if np.all(expected_trj_err <= cfg.delta_q_max):
-                self.check_delta = False
-                self.delta_q_max = np.copy(cfg.delta_q_max)
-                self.unfeasible_cnt = "FEASIBLE"
-            else:
-                self.unfeasible_cnt = "RECOVERING"
 
         return {
             "h_min": float(h_min),

@@ -50,6 +50,7 @@ import json
 import math
 import time
 from typing import Any, Dict, List, Optional, Sequence
+import uuid
 
 import numpy as np
 from rclpy.node import Node
@@ -194,6 +195,9 @@ class _JsonBridgePublisher(Node):
         self._pub_ep = self.create_publisher(String, "hri_episode_summary", qos_ep)
         self._pub_event = self.create_publisher(String, "hri_event", qos_ep)
 
+    def has_metadata_subscriber(self) -> bool:
+        return self._pub_meta.get_subscription_count() > 0
+
     def publish_metadata(self, meta: Dict[str, Any]) -> None:
         msg = String()
         msg.data = json.dumps(meta)
@@ -293,10 +297,15 @@ class HriTopicPublisher:
         """Broadcast run metadata and test_start=True so hri_logger_node opens CSVs."""
         if not self.enabled or self._closed:
             return
+        meta_payload = dict(metadata)
+        meta_payload.setdefault("run_id", f"{time.time_ns()}_{uuid.uuid4().hex[:8]}")
         if self._pub_json is not None:
-            self._pub_json.publish_metadata(metadata)
-        # Allow metadata to arrive before test_start=True triggers folder creation
-        time.sleep(0.05)
+            deadline = time.monotonic() + 0.5
+            while not self._pub_json.has_metadata_subscriber() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self._pub_json.publish_metadata(meta_payload)
+        # Allow reliable metadata to arrive before test_start=True triggers folder creation
+        time.sleep(0.15)
         if self._pub_test_start is not None:
             self._pub_test_start.publish_once(True)
             self._flush_bus()

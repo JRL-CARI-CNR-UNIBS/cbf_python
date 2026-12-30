@@ -273,6 +273,7 @@ def main() -> None:
         dq_max=cfg.Dq_max * dq_scale,
         ddq_max=cfg.DDq_max * ddq_scale,
         seed_override=args.seed,
+        enable_operator_cueing=use_bridge,
     )
 
     # --- 3. Setup Bridge (Real ROS 2 Hardware vs Offline FakeCommandBridge) ---
@@ -388,12 +389,14 @@ def main() -> None:
         viz_daemon = VisualizationDaemon(viz=viz, refresh_hz=60.0)
         viz_daemon.publish_stations(stations, target_box_half_extents=task_mgr.human_arr_tol_xyz)
 
-    op_display = OperatorCueDisplay(
-        station_names=sorted(stations.keys()),
-        enabled=(not args.no_operator_display),
-        fullscreen=(not args.windowed_display),
-        initial_cue="NONE",
-    )
+    op_display: Optional[OperatorCueDisplay] = None
+    if use_bridge and (not args.no_operator_display):
+        op_display = OperatorCueDisplay(
+            station_names=sorted(stations.keys()),
+            enabled=True,
+            fullscreen=(not args.windowed_display),
+            initial_cue="NONE",
+        )
 
     # --- 6. Move Robot Safely to HOME and Initialize First Segment ---
     bring_robot_home(cfg, q_start, HOME, bridge, ctrl)
@@ -401,7 +404,8 @@ def main() -> None:
     q = HOME.copy()
 
     planner, _, init_cue = task_mgr.initialize_first_segment(q)
-    op_display.set_cue(task_mgr.current_display_cue())
+    if op_display is not None:
+        op_display.set_cue(task_mgr.current_display_cue())
     ctrl.trajectory_time = 0.0
     ctrl.Dtrajectory_time = 1.0
 
@@ -414,7 +418,8 @@ def main() -> None:
         f"| uncertainty={cfg.cbf_uncertainty_mode} | bridge={use_bridge} | duration={duration:.1f}s ==="
     )
     print(f"ROS telemetry publishing -> {'ON (hri_logger_node)' if publish_ros_topics else 'OFF (--no-ros-logs)'}")
-    print(init_cue)
+    if init_cue:
+        print(init_cue)
 
     t = 0.0
     guardrail_warned = False
@@ -453,7 +458,11 @@ def main() -> None:
 
             # 7a. Read current human skeleton keypoints and nominal trajectory point
             obs_pos, obs_vel, obs_acc = bridge.getObstacles(elapsed=t)
-            hand_pos = bridge.getKeypointPositions(task_mgr.human_arrival_kp_idx, elapsed=t)
+            hand_pos = (
+                bridge.getKeypointPositions(task_mgr.human_arrival_kp_idx, elapsed=t)
+                if use_bridge
+                else None
+            )
             nom_q, nom_dq, nom_ddq = planner.getMotionLaw(ctrl.trajectory_time)
 
             # 7b. Solve CBF-QP (optimal), ISO 10218 velocity scaling (ssm / ssm_meas_vel), or unfiltered nominal baseline
@@ -618,7 +627,8 @@ def main() -> None:
 
             if human_cue:
                 print(human_cue)
-            op_display.set_cue(task_mgr.current_display_cue())
+            if op_display is not None:
+                op_display.set_cue(task_mgr.current_display_cue())
 
             if switched:
                 pub.publish_episode(ep_row)
@@ -641,9 +651,10 @@ def main() -> None:
 
             # 7g. Update 3D Meshcat visualization (non-blocking 60 Hz background thread)
             if viz_daemon:
+                h_hud = f"H target: {task_mgr.h_goal}" if use_bridge else "H: CSV replay"
                 hud = (
                     f"Exp: {args.exp} ({args.controller})\n"
-                    f"H target: {task_mgr.h_goal} | R: {task_mgr.r_start}->{task_mgr.r_goal} (next: {task_mgr.r_next})\n"
+                    f"{h_hud} | R: {task_mgr.r_start}->{task_mgr.r_goal} (next: {task_mgr.r_next})\n"
                     f"h_min: {h_true:+.3f} m | scale: {out['Dtrajectory_time']:.2f}"
                 )
                 viz_daemon.push_state(
@@ -664,7 +675,8 @@ def main() -> None:
         partial_row = task_mgr.flush_partial_episode()
         pub.publish_episode(partial_row)
         pub.close()
-        op_display.close()
+        if op_display is not None:
+            op_display.close()
         if bridge is not None:
             bridge.shutdown()
         if ros_inited_here and rclpy.ok():

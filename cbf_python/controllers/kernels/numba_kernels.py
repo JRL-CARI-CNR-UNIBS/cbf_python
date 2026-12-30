@@ -69,22 +69,23 @@ def build_free_forced_one_step(Ts: float, nq: int):
 # 2) Constraint Row Builders (In-Place Assembly into A and c)
 # ------------------------------------------------------------
 @njit(cache=True, fastmath=True)
-def fill_scaling_rows(A, c, row, nq, Tc, Dtraj, DDtraj_max):
+def fill_scaling_rows(A, c, row, nq, Tc, Dtraj, DDtraj_max, max_scaling=1.0):
     """
     Assemble linear inequality constraints for trajectory time-scaling.
 
     Enforces bounds on the path progression rate dot{xi} and its derivative ddot{xi}:
-        1. dot{xi}(k+1) <= 1  <=>  -Tc * ddot{xi} >= -(1 - dot{xi})
-        2. dot{xi}(k+1) >= 0  <=>  +Tc * ddot{xi} >= -dot{xi}
+        1. dot{xi}(k+1) <= s_max   <=>  -Tc * ddot{xi} >= -(s_max - dot{xi})
+        2. dot{xi}(k+1) >= 0       <=>  +Tc * ddot{xi} >= -dot{xi}
         3. ddot{xi} <= DDtraj_max  <=>  -1 * ddot{xi} >= -DDtraj_max
 
     Convention in quadprog: A_qp^T * x >= c_qp, where A has constraints as rows.
     """
-    # Upper velocity bound: dot{xi}(k+1) <= 1
+    s_max = max(0.0, min(1.0, max_scaling))
+    # Upper velocity bound: dot{xi}(k+1) <= s_max (1e-9 slack avoids equality degeneracy at s_max=0)
     for j in range(A.shape[1]):
         A[row, j] = 0.0
     A[row, nq] = -Tc
-    c[row] = -(1.0 - Dtraj)
+    c[row] = -(s_max - Dtraj) - 1e-9
     row += 1
 
     # Lower velocity bound: dot{xi}(k+1) >= 0 (prevents backward execution)
@@ -476,7 +477,6 @@ def append_cbf_rows_loop(
 fill_cbf_rows = append_cbf_rows_loop
 
 
-
 # ------------------------------------------------------------
 # 3) Objective Assembly: Assemble Hessian P and Linear Vector b
 # ------------------------------------------------------------
@@ -567,7 +567,8 @@ def assemble_qp_inplace_diag(
         c[i] = 0.0
 
     row = 0
-    row = fill_scaling_rows(A, c, row, nq, Tc, Dtraj, DDtraj_max=DDtraj_max)
+    max_scaling_bound = 1.0 if HAS_CBF else ref_scaling
+    row = fill_scaling_rows(A, c, row, nq, Tc, Dtraj, DDtraj_max=DDtraj_max, max_scaling=max_scaling_bound)
 
     x0 = np.empty(nq * 2)
     for i in range(nq):
@@ -653,5 +654,108 @@ def assemble_qp_inplace(
 
 # Convenient alias
 fill_cbf_rows = append_cbf_rows_loop
+
+
+# ------------------------------------------------------------
+# 5) In-Place QP Objective Combination & State/Tube Integration
+# ------------------------------------------------------------
+@njit(cache=True, fastmath=True)
+def combine_qp_objective_inplace(
+    P_out, b_out,
+    P_pos, P_vel, P_scaling, P_acc, P_tube,
+    b_pos, b_vel, b_scaling, b_acc,
+    lambda_pos, lambda_vel, lambda_scaling, lambda_acc, lambda_tube,
+):
+    """Combine weighted Hessian and linear gradient vectors in-place with zero allocations."""
+    n = P_out.shape[0]
+    for i in range(n):
+        b_out[i] = (
+            lambda_pos * b_pos[i]
+            + lambda_vel * b_vel[i]
+            + lambda_scaling * b_scaling[i]
+            + lambda_acc * b_acc[i]
+        )
+        for j in range(n):
+            P_out[i, j] = (
+                lambda_pos * P_pos[i, j]
+                + lambda_vel * P_vel[i, j]
+                + lambda_scaling * P_scaling[i, j]
+                + lambda_acc * P_acc[i, j]
+                + lambda_tube * P_tube[i, j]
+            )
+
+
+@njit(cache=True, fastmath=True)
+def integrate_and_update_tube_inplace(
+    q, dq, ddq,
+    nominal_q,
+    cfg_delta_q_max,
+    delta_q_max,
+    Tc,
+    traj_time, Dtraj, DDtraj,
+    expand_tube,
+    check_delta,
+):
+    """
+    Integrate (q, dq, traj_time, Dtraj) in-place and apply tube expansion/monotonic recovery.
+
+    Returns:
+        (traj_time_new, Dtraj_new, max_tube_ratio, check_delta_new, recovery_state)
+        where recovery_state is:
+            0 = unchanged
+            1 = recovery finished (set status to FEASIBLE)
+            2 = recovery ongoing  (set status to RECOVERING)
+    """
+    nq = q.size
+    max_tube_ratio = 0.0
+    all_within = True
+    half_tc2 = 0.5 * Tc * Tc
+
+    for i in range(nq):
+        qi = q[i]
+        dqi = dq[i]
+        ddqi = ddq[i]
+        qi_new = qi + dqi * Tc + half_tc2 * ddqi
+        q[i] = qi_new
+        dq[i] = dqi + ddqi * Tc
+
+        err = abs(qi_new - nominal_q[i])
+        bound = cfg_delta_q_max[i]
+        denom = bound if bound > 1e-9 else 1e-9
+        ratio = err / denom
+        if ratio > max_tube_ratio:
+            max_tube_ratio = ratio
+        if err > bound:
+            all_within = False
+
+    traj_time_new = traj_time + Dtraj * Tc + half_tc2 * DDtraj
+    Dtraj_new = Dtraj + DDtraj * Tc
+    if Dtraj_new < 0.0:
+        Dtraj_new = 0.0
+    elif Dtraj_new > 1.0:
+        Dtraj_new = 1.0
+
+    check_delta_new = check_delta
+    recovery_state = 0
+    if expand_tube:
+        for i in range(nq):
+            err = abs(q[i] - nominal_q[i])
+            if err > cfg_delta_q_max[i]:
+                delta_q_max[i] = err
+                check_delta_new = True
+    elif check_delta:
+        for i in range(nq):
+            err = abs(q[i] - nominal_q[i])
+            val = delta_q_max[i] if delta_q_max[i] < err else err
+            delta_q_max[i] = cfg_delta_q_max[i] if cfg_delta_q_max[i] > val else val
+        if all_within:
+            check_delta_new = False
+            for i in range(nq):
+                delta_q_max[i] = cfg_delta_q_max[i]
+            recovery_state = 1
+        else:
+            recovery_state = 2
+
+    return traj_time_new, Dtraj_new, max_tube_ratio, check_delta_new, recovery_state
 
 

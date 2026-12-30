@@ -26,7 +26,9 @@ Theoretical Overview:
 from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Any
+import math
 import numpy as np
+from numba import njit
 from scipy.stats import norm
 import matplotlib.pyplot as plt
 
@@ -34,6 +36,55 @@ from cbf_python.controllers.base_optimal_controller import (
     BCFOptimalController,
     ControllerConfig,
 )
+
+
+@njit(cache=True, fastmath=False)
+def _eval_gaussian_weights_njit(
+    h: float,
+    d: float,
+    v_rel: float,
+    means: np.ndarray,
+    inv_covs: np.ndarray,
+    norm_consts: np.ndarray,
+    lambda_refs: np.ndarray,
+):
+    """Evaluate Gaussian mixture normalized weights and blend [pos, vel, acc, scaling, gamma]."""
+    n_sets = means.shape[0]
+    if n_sets == 0:
+        return False, 0.0, 0.0, 0.0, 0.0, 0.0
+
+    raw_w = np.empty(n_sets, dtype=np.float64)
+    total_w = 0.0
+    for i in range(n_sets):
+        d0 = h - means[i, 0]
+        d1 = d - means[i, 1]
+        d2 = v_rel - means[i, 2]
+        ic = inv_covs[i]
+        m0 = ic[0, 0] * d0 + ic[0, 1] * d1 + ic[0, 2] * d2
+        m1 = ic[1, 0] * d0 + ic[1, 1] * d1 + ic[1, 2] * d2
+        m2 = ic[2, 0] * d0 + ic[2, 1] * d1 + ic[2, 2] * d2
+        quad = d0 * m0 + d1 * m1 + d2 * m2
+        w = norm_consts[i] * math.exp(-0.5 * quad)
+        raw_w[i] = w
+        total_w += w
+
+    if total_w == 0.0 or not math.isfinite(total_w):
+        return False, 0.0, 0.0, 0.0, 0.0, 0.0
+
+    inv_total = 1.0 / total_w
+    l_pos = 0.0
+    l_vel = 0.0
+    l_acc = 0.0
+    l_sca = 0.0
+    gamma = 0.0
+    for i in range(n_sets):
+        wn = raw_w[i] * inv_total
+        l_pos += wn * lambda_refs[i, 0]
+        l_vel += wn * lambda_refs[i, 1]
+        l_acc += wn * lambda_refs[i, 2]
+        l_sca += wn * lambda_refs[i, 3]
+        gamma += wn * lambda_refs[i, 4]
+    return True, l_pos, l_vel, l_acc, l_sca, gamma
 
 
 @dataclass
@@ -91,14 +142,34 @@ class GaussianControllerConfig(ControllerConfig):
                 gauss_str += f"\n  Set {i + 1}:\n{g_set}"
         return base_str + gauss_str
 
+    def _pack_gaussian_arrays(self) -> None:
+        """Pack Gaussian cluster parameters into contiguous float64 arrays for Numba evaluation."""
+        n = len(self.gaussian_sets)
+        self._means = np.empty((n, 3), dtype=np.float64)
+        self._inv_covs = np.empty((n, 3, 3), dtype=np.float64)
+        self._norm_consts = np.empty(n, dtype=np.float64)
+        self._lambda_refs = np.empty((n, 5), dtype=np.float64)
+        for i, g_set in enumerate(self.gaussian_sets):
+            self._means[i, 0] = g_set.means["h"]
+            self._means[i, 1] = g_set.means["d"]
+            self._means[i, 2] = g_set.means["v_rel"]
+            self._inv_covs[i, :, :] = g_set.inv_covariance
+            self._norm_consts[i] = g_set.norm_const
+            self._lambda_refs[i, 0] = g_set.lambda_ref["pos"]
+            self._lambda_refs[i, 1] = g_set.lambda_ref["vel"]
+            self._lambda_refs[i, 2] = g_set.lambda_ref["acc"]
+            self._lambda_refs[i, 3] = g_set.lambda_ref["scaling"]
+            self._lambda_refs[i, 4] = g_set.lambda_ref["gamma"]
+
     def precompute_gaussian_parameters(self) -> None:
-        """Compute inverse covariance matrices and multivariate normal normalization constants."""
+        """Compute inverse covariance matrices, normalization constants, and contiguous Numba buffers."""
         for g_set in self.gaussian_sets:
             cov = g_set.covariance
             g_set.inv_covariance = np.linalg.inv(cov)
             det_cov = np.linalg.det(cov)
             # 1 / sqrt((2*pi)^3 * |Sigma|)
             g_set.norm_const = 1.0 / np.sqrt(((2.0 * np.pi) ** 3) * det_cov)
+        self._pack_gaussian_arrays()
 
     def plot_gaussians(self) -> None:
         """Plot 1D marginal distributions for h, d, and v_rel for each set."""
@@ -166,39 +237,21 @@ class GaussianController(BCFOptimalController):
 
     def update_parameters(self, h: float, d: float, v_rel: float) -> None:
         """Evaluate Mahalanobis distance weights and blend controller lambdas dynamically."""
-        current_state = np.array([h, d, v_rel])
-        raw_weights = []
-
-        for g_set in self.cfg.gaussian_sets:
-            mean_vector = np.array([
-                g_set.means["h"],
-                g_set.means["d"],
-                g_set.means["v_rel"],
-            ])
-            diff = current_state - mean_vector
-            exponent = -0.5 * float(diff.T @ g_set.inv_covariance @ diff)
-            weight = g_set.norm_const * np.exp(exponent)
-            raw_weights.append(weight)
-
-        total_weight = sum(raw_weights)
-        if total_weight == 0.0 or not np.isfinite(total_weight):
+        if not hasattr(self.cfg, "_means") or self.cfg._means.shape[0] != len(self.cfg.gaussian_sets):
+            self.cfg._pack_gaussian_arrays()
+        valid, l_pos, l_vel, l_acc, l_sca, gamma = _eval_gaussian_weights_njit(
+            float(h),
+            float(d),
+            float(v_rel),
+            self.cfg._means,
+            self.cfg._inv_covs,
+            self.cfg._norm_consts,
+            self.cfg._lambda_refs,
+        )
+        if not valid:
             return
-
-        normalized_weights = [w / total_weight for w in raw_weights]
-        final_lambdas = {
-            "pos": 0.0,
-            "vel": 0.0,
-            "acc": 0.0,
-            "scaling": 0.0,
-            "gamma": 0.0,
-        }
-
-        for val in final_lambdas:
-            for i in range(self.cfg.n_gaussian_sets):
-                final_lambdas[val] += normalized_weights[i] * self.cfg.gaussian_sets[i].lambda_ref[val]
-
-        self.cfg.lambda_pos = final_lambdas["pos"]
-        self.cfg.lambda_vel = final_lambdas["vel"]
-        self.cfg.lambda_acc = final_lambdas["acc"]
-        self.cfg.lambda_scaling = final_lambdas["scaling"]
-        self.cfg.gamma = final_lambdas["gamma"]
+        self.cfg.lambda_pos = float(l_pos)
+        self.cfg.lambda_vel = float(l_vel)
+        self.cfg.lambda_acc = float(l_acc)
+        self.cfg.lambda_scaling = float(l_sca)
+        self.cfg.gamma = float(gamma)

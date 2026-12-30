@@ -20,11 +20,46 @@ TR_DEFAULT: float = 0.15     # Reaction time [s]
 A_S_DEFAULT: float = 2.5     # Maximum human deceleration [m/s^2]
 
 
+@njit(cache=True, fastmath=True)
 def damped_pinv_svd(J: np.ndarray, damping: float = 1e-4) -> np.ndarray:
     """Compute damped pseudoinverse via Singular Value Decomposition."""
-    U, S, Vt = np.linalg.svd(J, full_matrices=False)
-    S_damped = S / (S ** 2 + damping ** 2)
-    return Vt.T @ np.diag(S_damped) @ U.T
+    U, S, Vt = np.linalg.svd(np.ascontiguousarray(J), full_matrices=False)
+    S_damped = S / (S * S + damping * damping)
+    # Compute Vt.T * S_damped @ U.T without allocating np.diag(S_damped)
+    VtT = Vt.T
+    scaled = np.empty_like(VtT)
+    for i in range(VtT.shape[0]):
+        for j in range(VtT.shape[1]):
+            scaled[i, j] = VtT[i, j] * S_damped[j]
+    return scaled @ U.T
+
+
+@njit(cache=True, fastmath=True)
+def assemble_pid_objective_njit(
+    J: np.ndarray,
+    dJ: np.ndarray,
+    dq: np.ndarray,
+    p_goal: np.ndarray,
+    p_tool: np.ndarray,
+    v_goal: np.ndarray,
+    v_tool: np.ndarray,
+    error_rot: np.ndarray,
+    w_goal: np.ndarray,
+    w_tool: np.ndarray,
+    Kp_tra: np.ndarray,
+    Kd_tra: np.ndarray,
+    Kp_rot: np.ndarray,
+    Kd_rot: np.ndarray,
+):
+    """Assemble Cartesian PD desired acceleration and QP tracking terms (P, b, dtwist_tool)."""
+    dtwist_tool = np.empty(6, dtype=np.float64)
+    for i in range(3):
+        dtwist_tool[i] = Kp_tra[i] * (p_goal[i] - p_tool[i]) + Kd_tra[i] * (v_goal[i] - v_tool[i])
+        dtwist_tool[3 + i] = Kp_rot[i] * error_rot[i] + Kd_rot[i] * (w_goal[i] - w_tool[i])
+    rhs = dtwist_tool - dJ @ dq
+    P = J.T @ J
+    b = J.T @ rhs
+    return P, b, dtwist_tool
 
 
 @njit(cache=True, fastmath=True)

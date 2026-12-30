@@ -43,9 +43,9 @@ controller:
   C_0: 0.10
   beta: 2.326
   T_f_bar: 0.3
-  sigma_p: 0.015
-  sigma_v: 0.045
-  sigma_a: 0.20
+  sigma_p: 0.010
+  sigma_v: 0.285
+  sigma_a: 2.24
   Tr: 0.15
   a_s: 2.5
   max_obstacles: 20
@@ -87,7 +87,7 @@ controller:
   # --- Soft tube & joint limits ---
   use_soft_tube: false
   lambda_tube: 1.0e5
-  delta_deg: 6
+  delta_deg: 10
   # Joint velocity limits (rad/s) and acceleration limits (rad/s^2)
   Dq_max: [3.14159265, 3.14159265, 3.14159265, 6.28318531, 6.28318531, 6.28318531]
   DDq_max: [15.70796327, 15.70796327, 15.70796327, 31.41592654, 31.41592654, 31.41592654]
@@ -135,7 +135,7 @@ experiments:
   exp1_blind_replay:
     description: "Offline replay of recorded non-yielding human skeleton CSV via FakeCommandBridge."
     use_bridge: false
-    csv_path: "skeleton_vectors/skeleton_vectors_23.csv"
+    csv_path: "skeleton_vectors/blind_human_20261229_174236.csv"
     duration: 180.0
     seed: 2026
     stratified_weights:

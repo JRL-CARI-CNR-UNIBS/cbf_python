@@ -17,8 +17,8 @@ Visual style follows `cbf_results_plotter.py`:
   - True LaTeX serif typography (falls back gracefully with `--no-usetex` or if
     `pdflatex`/`latex` is missing).
   - Consistent method color palette: Proposed `#1f77b4`, SSM-CBF `#d62728`,
-    SSM-MeasVel `#0b8909`, SSM-Fixed `#7f7f7f`, Pred-CBF (beta=0) `#9467bd`,
-    Pred-CBF (Static Delta) `#8c564b`.
+    SSM-MeasVel `#0b8909`, SSM-Fixed `#7f7f7f`, Untightened-CBF `#9467bd`,
+    Static-Margin-CBF `#8c564b`.
   - Distance plots show `d^0_true`, `d_min`, flat `C_0`, dynamic shaded band
     `C_0 + beta * sigma_eff(tau*)`, collision `0.0 m`, and shaded regions for
     CBF Active, QP Infeasible / Braking, and Tube Recovery.
@@ -119,15 +119,15 @@ METHOD_STYLE: Dict[str, Dict[str, Any]] = {
         "marker": "D",
     },
     "pred_no_unc": {
-        "label": r"Pred-CBF ($\beta=0$)",
-        "latex": r"Pred-CBF ($\beta=0$)",
+        "label": "Untightened-CBF",
+        "latex": r"Untightened-CBF",
         "color": "#9467bd",
         "linestyle": "-.",
         "marker": "v",
     },
     "pred_static_unc": {
-        "label": r"Pred-CBF (Static $\Delta$)",
-        "latex": r"Pred-CBF (Static $\Delta$)",
+        "label": "Static-Margin-CBF",
+        "latex": r"Static-Margin-CBF",
         "color": "#8c564b",
         "linestyle": ":",
         "marker": "P",
@@ -588,8 +588,9 @@ def compute_uncertainty_calibration(
 
     fc = min(6.0, 0.4 * fs)
     b, a = butter(4, fc / (0.5 * fs), btype="low")
-    target_taus = np.array([0.05, 0.10, 0.15, 0.20, 0.25, 0.30])
-    steps = sorted(set(max(1, int(round(tau / dt))) for tau in target_taus))
+    t_f_bar = float(yaml_ctrl.get("T_f_bar", 0.30))
+    max_step = max(1, int(round(t_f_bar / dt)))
+    steps = list(range(1, max_step + 1))
     taus = np.array([s * dt for s in steps])
 
     ep_list, ev_list, ea_list = [], [], []
@@ -616,7 +617,6 @@ def compute_uncertainty_calibration(
 
     ep_all, ev_all, ea_all = np.vstack(ep_list), np.vstack(ev_list), np.vstack(ea_list)
     beta = float(yaml_ctrl.get("beta", 2.326))
-    t_f_bar = float(yaml_ctrl.get("T_f_bar", 0.30))
     yaml_sp = float(yaml_ctrl.get("sigma_p", 0.015))
     yaml_sv = float(yaml_ctrl.get("sigma_v", 0.045))
     yaml_sa = float(yaml_ctrl.get("sigma_a", 0.20))
@@ -712,16 +712,14 @@ def plot_calibration_figures(calib: Dict[str, Any], fig_dir: Path, use_tex: bool
     # 2. Empirical coverage vs horizon
     fig, ax = plt.subplots(figsize=(7.2, 4.8))
     ax.plot(taus, calib["cov_fit"], "o-", color="#1f77b4", lw=2.4, markersize=6.5, label=r"Calibrated $\beta\sigma_{\mathrm{eff}}(\tau)$")
-    ax.plot(taus, calib["cov_yaml"], "s--", color="#d62728", lw=2.0, markersize=6, label="Uncalibrated Config Defaults")
     pct_sym = r"\%" if use_tex else "%"
     ax.axhline(99.0, color="black", linestyle=":", lw=1.8, label=rf"Target 99{pct_sym} Coverage ($\beta=2.326$)")
     ax.set_xlabel(r"Prediction Horizon $\tau$ [s]")
-    pct_sym = r"\%" if use_tex else "%"
     ax.set_ylabel(rf"One-Sided Empirical Coverage [{pct_sym}]")
     ax.set_title(_fmt_bold("Empirical One-Sided Uncertainty Coverage", use_tex))
     ax.set_xlim(0.0, float(taus[-1]) * 1.05)
-    y_min = max(0.0, min(float(np.min(calib["cov_yaml"])), float(np.min(calib["cov_fit"]))) - 5.0)
-    ax.set_ylim(y_min, 101.5)
+    y_min = max(0.0, min(96.0, float(np.min(calib["cov_fit"])) - 1.5))
+    ax.set_ylim(y_min, 100.5)
     ax.grid(True, linestyle="--", alpha=0.6)
     ax.legend(loc="lower left", frameon=True, shadow=True)
     _save_pdf(fig, fig_dir / "fig_calib_empirical_coverage.pdf")
@@ -1348,47 +1346,51 @@ def write_overleaf_tables(
         f"% Calibrated on {calib['csv_name']} (kp {calib['kp_idx']}, "
         f"{'fixed sigma_p=' + format(calib['sigma_p_fixed'], '.3f') + ' m' if calib.get('sigma_p_fixed') is not None else 'free 3-param NNLS'})."
         if calib is not None
-        else "% Calibrated row pending (--blind-human-csv not provided)."
+        else "% Calibrated rows pending (--blind-human-csv not provided)."
     )
+    if calib is not None:
+        fsp, fsv, fsa = calib["fit_params"]
+        caption_t2 = (
+            rf"Empirical Calibration Results Across Lookahead Horizons "
+            rf"($\sigma_p = {fsp:.3f}\,\mathrm{{m}}$, $\sigma_v = {fsv:.3f}\,\mathrm{{m/s}}$, "
+            rf"$\sigma_a = {fsa:.2f}\,\mathrm{{m/s^2}}$, $\beta = {beta:.3f}$)"
+        )
+    else:
+        caption_t2 = rf"Empirical Calibration Results Across Lookahead Horizons ($\beta = {beta:.3f}$)"
+
     t2_lines = [
         "% --- TABLE II: EMPIRICAL UNCERTAINTY CALIBRATION ---",
         calib_note,
         r"\begin{table}[t]",
         r"\centering",
-        r"\caption{Empirical Calibration of $\Sigma_\psi$ and One-Sided Prediction Coverage ($\beta = " + f"{beta:.3f}" + r"$)}",
+        rf"\caption{{{caption_t2}}}",
         r"\label{tab:calibration}",
-        r"\begin{tabular}{lccccc}",
+        r"\begin{tabular}{cccc}",
         r"\toprule",
-        r"Parameter Set & $\sigma_p$ [m] & $\sigma_v$ [m/s] & $\sigma_a$ [m/s$^2$] & Cov.\ @0.15\,s [\%] & Cov.\ @0.30\,s [\%] \\",
+        r"$\tau$ [s] & $\varepsilon_{0.99}(\tau)$ [m] & $\beta\sigma_{\mathrm{eff}}(\tau)$ [m] & Cov.\ [\%] \\",
         r"\midrule",
     ]
     if calib is not None:
-        taus = calib["taus"]
-        i_mid = int(np.argmin(np.abs(taus - 0.15)))
-        i_end = int(np.argmin(np.abs(taus - 0.30)))
-        ysp, ysv, ysa = calib["yaml_params"]
-        fsp, fsv, fsa = calib["fit_params"]
-        t2_lines.append(rf"Uncalibrated defaults & {ysp:.3f} & {ysv:.3f} & {ysa:.2f} & {calib['cov_yaml'][i_mid]:.1f} & {calib['cov_yaml'][i_end]:.1f} \\")
-        t2_lines.append(rf"Calibrated (99\% fit) & {fsp:.3f} & {fsv:.3f} & {fsa:.2f} & {calib['cov_fit'][i_mid]:.1f} & {calib['cov_fit'][i_end]:.1f} \\")
+        for tau, q99, mf, cf in zip(
+            calib["taus"],
+            calib["emp_p99_1s"],
+            calib["margin_fit"],
+            calib["cov_fit"],
+        ):
+            t2_lines.append(
+                rf"{tau:.3f} & {q99:.3f} & {mf:.3f} & {cf:.1f} \\"
+            )
     else:
         t2_lines.append(r"% TODO: pass --blind-human-csv to populate Table II")
-        t2_lines.append(r"Calibrated (99\% fit) & -- & -- & -- & -- & -- \\")
+        t2_lines.append(r"-- & -- & -- & -- \\")
     t2_lines.extend([r"\bottomrule", r"\end{tabular}", r"\end{table}"])
     table_paths["V-B"] = _write_table("V-B", "table_II_calibration.txt", "Table II (Section V-B)", t2_lines)
 
     # --- Table III: Exp 1 Offline Benchmark & Ablations (Section V-C) ---
     exp1 = [r for r in runs if r.experiment == "exp1_blind_replay"]
     e1_map = {r.method_key: r for r in exp1}
-    nom_run = e1_map.get("nominal")
-    nom_note = (
-        f"Unfiltered nominal replay caused {int(nom_run.metrics.get('n_collision_events', 0))} collision event(s) "
-        f"({nom_run.metrics.get('pct_collision', 0.0):.2f}\\% of cycles below 0.0~m)."
-        if nom_run is not None
-        else "% TODO: run --exp exp1_blind_replay --controller nominal for dataset hazard sanity check."
-    )
     t3_lines = [
         "% --- TABLE III: EXPERIMENT 1 (OFFLINE BLIND-HUMAN REPLAY) ---",
-        f"% Nominal sanity check: {nom_note}",
         r"\begin{table*}[t]",
         r"\centering",
         r"\caption{Experiment 1 — Offline Blind-Human Replay: Comparative Benchmark and Uncertainty Ablations}",

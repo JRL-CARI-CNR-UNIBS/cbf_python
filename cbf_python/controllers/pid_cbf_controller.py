@@ -35,7 +35,11 @@ import quadprog
 import pinocchio as pin
 
 from cbf_python.controllers.kernels.numba_kernels import build_free_forced_one_step
-from cbf_python.controllers.kernels.cbf_numba_lib import assemble_qp_PID_problem, damped_pinv_svd
+from cbf_python.controllers.kernels.cbf_numba_lib import (
+    assemble_qp_PID_problem,
+    assemble_pid_objective_njit,
+    damped_pinv_svd,
+)
 
 
 class UR10CBFController:
@@ -77,11 +81,11 @@ class UR10CBFController:
         self.frames_ids = list(frames_ids) if frames_ids is not None else [self.tool_frame_id]
         self.Tc = float(Tc)
 
-        # Gains
-        self.Kp_tra = np.asarray(Kp_tra, dtype=float)
-        self.Kd_tra = np.asarray(Kd_tra, dtype=float)
-        self.Kp_rot = np.asarray(Kp_rot, dtype=float)
-        self.Kd_rot = np.asarray(Kd_rot, dtype=float)
+        # Gains normalized to contiguous 3-element float64 vectors for Numba
+        self.Kp_tra = np.broadcast_to(np.asarray(Kp_tra, dtype=np.float64), (3,)).copy()
+        self.Kd_tra = np.broadcast_to(np.asarray(Kd_tra, dtype=np.float64), (3,)).copy()
+        self.Kp_rot = np.broadcast_to(np.asarray(Kp_rot, dtype=np.float64), (3,)).copy()
+        self.Kd_rot = np.broadcast_to(np.asarray(Kd_rot, dtype=np.float64), (3,)).copy()
 
         self.gamma = float(gamma)
         self.Tr = float(Tr)
@@ -123,6 +127,11 @@ class UR10CBFController:
         self.c = np.zeros(self.n_constraints, dtype=np.float64)
         self.u_prev = np.zeros(nq, dtype=np.float64)
         self.N_miss = 0
+        nF = len(self.frames_ids)
+        self._frames_p = np.zeros((nF, 3), dtype=np.float64)
+        self._frames_v = np.zeros((nF, 3), dtype=np.float64)
+        self._Jlins = np.zeros((nF, 3, nq), dtype=np.float64)
+        self._dJlins = np.zeros((nF, 3, nq), dtype=np.float64)
 
     def reset_state(self, q0: np.ndarray, dq0: Optional[np.ndarray] = None) -> None:
         """Reset internal joint state."""
@@ -195,23 +204,32 @@ class UR10CBFController:
             model, data, self.q, self.dq, self.tool_frame_id, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
         )
 
-        acc_lin = self.Kp_tra * (G - translation_bt) + self.Kd_tra * (twist_goal[:3] - vel_lin)
-        acc_ang = self.Kp_rot * error_rot + self.Kd_rot * (twist_goal[3:] - vel_ang)
-        dtwist_tool = np.hstack([acc_lin, acc_ang])
-
-        P, b = self.matrix_ensemble(J, dJ, self.dq, dtwist_tool)
+        twist_goal_arr = np.ascontiguousarray(twist_goal, dtype=np.float64)
+        P, b, dtwist_tool = assemble_pid_objective_njit(
+            np.ascontiguousarray(J, dtype=np.float64),
+            np.ascontiguousarray(dJ, dtype=np.float64),
+            self.dq,
+            np.ascontiguousarray(G, dtype=np.float64),
+            np.ascontiguousarray(translation_bt, dtype=np.float64),
+            twist_goal_arr[:3],
+            np.ascontiguousarray(vel_lin, dtype=np.float64),
+            np.ascontiguousarray(error_rot, dtype=np.float64),
+            twist_goal_arr[3:],
+            np.ascontiguousarray(vel_ang, dtype=np.float64),
+            self.Kp_tra,
+            self.Kd_tra,
+            self.Kp_rot,
+            self.Kd_rot,
+        )
 
         h_min = np.inf
         d_min = np.inf
-        nq = model.nq
         vr_min = np.inf
         vh_min = np.inf
-        nF = len(self.frames_ids)
-
-        frames_p = np.zeros((nF, 3), dtype=np.float64)
-        frames_v = np.zeros((nF, 3), dtype=np.float64)
-        Jlins = np.zeros((nF, 3, nq), dtype=np.float64)
-        dJlins = np.zeros((nF, 3, nq), dtype=np.float64)
+        frames_p = self._frames_p
+        frames_v = self._frames_v
+        Jlins = self._Jlins
+        dJlins = self._dJlins
 
         for i, f_id in enumerate(self.frames_ids):
             Tf = self.data.oMf[f_id]
