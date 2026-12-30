@@ -22,7 +22,6 @@ All safety controllers share the **same capsule geometry, `C_0`, `Tr`, `a_s`, an
 | **`SSM-Fixed`** | `--controller ssm` | Legacy ISO 10218-2 Eq. (2) velocity scaling assuming constant `v̂_h = 1.6 m/s` and constant `C_ssm`. | Yes (ref row) | Optional |
 | **`Untightened-CBF`** | `--controller optimal --uncertainty-mode none` | Ablation A: predictive CBF with uncertainty tightening removed. | Yes | **Blocked (unsafe)** |
 | **`Static-Margin-CBF`** | `--controller optimal --uncertainty-mode static` | Ablation B: predictive CBF with constant worst-case margin `β σ_eff(T̄_f)`. | Yes | Optional |
-| **`Nominal`** | `--controller nominal` | Unfiltered reference trajectory (no human awareness). Used solely as a 1-sentence dataset hazard check. | Yes (check only) | **Blocked (unsafe)** |
 
 ### Experiment Descriptions (Robot Trajectory, Operator Motion, and Purpose)
 
@@ -225,9 +224,6 @@ python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --co
 
 # 6. Ablation B: Predictive CBF with constant worst-case margin (static beta*sigma_eff(T_f_bar))
 python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller optimal --uncertainty-mode static  --no-viz
-
-# 7. Dataset sanity check: Unfiltered Nominal (offline only, NOT a competing method)
-python -m cbf_python.experiments.run_hri_validation --exp exp1_blind_replay --controller nominal  --no-viz
 ```
 
 *(Optional: you can also run `--controller ssm_cbf_fixed` for constant-`v_h` SSM-CBF inside the QP.)*

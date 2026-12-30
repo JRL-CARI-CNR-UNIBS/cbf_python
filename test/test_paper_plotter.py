@@ -1,5 +1,6 @@
 """Tests for IEEE T-ASE standalone figure and Overleaf LaTeX table generator."""
 
+import json
 from pathlib import Path
 import sys
 from unittest.mock import patch
@@ -385,6 +386,95 @@ def test_hri_logger_node_creates_standardized_run_folder(tmp_path):
         assert run_dir.name.startswith("experiment_2d_proposed_")
         assert (run_dir / "run_metadata.yaml").exists()
         assert len(list(run_dir.glob("*.csv"))) == 8
+    finally:
+        node.close_run_files()
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+def test_hri_logger_node_clears_metadata_and_handles_out_of_order_start(tmp_path):
+    rclpy = pytest.importorskip("rclpy")
+    from std_msgs.msg import Bool, String
+
+    if not rclpy.ok():
+        rclpy.init()
+    node = HriLoggerNode(output_dir=tmp_path, metadata_wait_timeout_s=5.0)
+    try:
+        # Run 1: metadata arrives before test_start=True
+        meta1 = {
+            "experiment": "exp1_blind_replay",
+            "controller": "optimal",
+            "cbf_mode": "predictive",
+            "cbf_uncertainty_mode": "dynamic",
+            "run_id": "run-1",
+        }
+        node._on_metadata(String(data=json.dumps(meta1)))
+        node._on_test_start(Bool(data=True))
+        dir1 = node._run_dir
+        assert dir1 is not None
+        assert dir1.name.startswith("experiment_1_proposed_")
+        assert node._active is True
+
+        # Stop Run 1 -> stale metadata must be purged
+        node._on_test_start(Bool(data=False))
+        assert node._active is False
+        assert node._pending_meta == {}
+        assert node._has_fresh_meta is False
+
+        # Stale TRANSIENT_LOCAL replay of run-1 metadata must be ignored
+        node._on_metadata(String(data=json.dumps(meta1)))
+        assert node._pending_meta == {}
+        assert node._has_fresh_meta is False
+
+        # Run 2 (out-of-order): test_start=True arrives BEFORE metadata
+        node._on_test_start(Bool(data=True))
+        assert node._active is False
+        assert node._awaiting_metadata is True
+        assert len([p for p in tmp_path.iterdir() if p.is_dir()]) == 1
+
+        meta2 = {
+            "experiment": "exp1_blind_replay",
+            "controller": "ssm_cbf",
+            "cbf_mode": "ssm_cbf",
+            "cbf_uncertainty_mode": "dynamic",
+            "run_id": "run-2",
+        }
+        node._on_metadata(String(data=json.dumps(meta2)))
+        dir2 = node._run_dir
+        assert node._active is True
+        assert node._awaiting_metadata is False
+        assert dir2 is not None
+        assert dir2.name.startswith("experiment_1_ssm_cbf_")
+        loaded_meta2 = yaml.safe_load((dir2 / "run_metadata.yaml").read_text(encoding="utf-8"))
+        assert loaded_meta2["controller"] == "ssm_cbf"
+        assert loaded_meta2["run_id"] == "run-2"
+
+        node._on_test_start(Bool(data=False))
+        assert node._pending_meta == {}
+    finally:
+        node.close_run_files()
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+def test_hri_logger_node_legacy_start_without_metadata_timeout(tmp_path):
+    rclpy = pytest.importorskip("rclpy")
+    from std_msgs.msg import Bool
+
+    if not rclpy.ok():
+        rclpy.init()
+    node = HriLoggerNode(output_dir=tmp_path, metadata_wait_timeout_s=0.05)
+    try:
+        node._on_test_start(Bool(data=True))
+        assert node._active is False
+        assert node._awaiting_metadata is True
+        node._on_metadata_wait_timeout()
+        assert node._active is True
+        assert node._awaiting_metadata is False
+        assert node._run_dir is not None
+        assert node._run_dir.name.startswith("experiment_unknown_unknown_")
     finally:
         node.close_run_files()
         node.destroy_node()

@@ -727,6 +727,9 @@ def test_classical_ssm_cbf_controller_modes(model_wrapper):
         cfg = ControllerConfig(
             Tc=0.002,
             C_0=0.10,
+            sigma_p=cfg_yaml.sigma_p,
+            sigma_v=cfg_yaml.sigma_v,
+            sigma_a=cfg_yaml.sigma_a,
             use_capsules=True,
             robot_capsule_radius=0.025,
             human_capsule_radius=0.025,
@@ -856,5 +859,232 @@ def test_runtime_deadline_overrun_detection_and_recovery(model_wrapper):
     assert out_off["deadline_missed"] == 0.0
     assert ctrl_off.N_miss == 0
     assert out_off["unfeasible"] == "FEASIBLE"
+
+
+def test_ssm_hard_scaling_enforces_stop_even_with_tiny_lambda_scaling(model_wrapper):
+    """Verify SSM baseline enforces dot{xi} <= alpha_ssm as a hard constraint, evaluated on nominal_Dq."""
+    import pinocchio as pin
+
+    cfg = ControllerConfig(
+        Tc=0.002,
+        C_0=0.10,
+        beta=2.326,
+        T_f_bar=0.3,
+        sigma_p=0.010,
+        sigma_v=0.285,
+        sigma_a=2.24,
+        Tr=0.15,
+        a_s=2.5,
+        lambda_pos=2440.67,
+        lambda_vel=1.0,
+        lambda_scaling=0.0503,
+        lambda_acc=0.000161,
+        use_capsules=True,
+        ssm_use_capsules=True,
+        ssm_use_measured_velocity=False,
+        ssm_human_max_speed=1.6,
+        enable_deadline_fallback=False,
+    )
+    ctrl = BCFOptimalController(model_wrapper=model_wrapper, cfg=cfg, useCbf=False)
+    ctrl.reset_state(HOME)
+
+    nominal_Dq = np.array([0.5, 0.0, 0.0, 0.0, 0.0, 0.0])
+    ctrl.dq = nominal_Dq.copy()
+    ctrl.Dtrajectory_time = 0.8
+
+    # Compute tool0 position and motion direction along nominal_Dq
+    data = model_wrapper.model.createData()
+    pin.computeForwardKinematicsDerivatives(model_wrapper.model, data, HOME, nominal_Dq, np.zeros(6))
+    pin.updateFramePlacements(model_wrapper.model, data)
+    f_tool = ctrl.tool_frame_id
+    p_tool = data.oMf[f_tool].translation.copy()
+    v_tool = pin.getFrameVelocity(model_wrapper.model, data, f_tool, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED).linear.copy()
+    v_dir = v_tool / np.linalg.norm(v_tool)
+
+    # Case 1: Human closer than effective_ssm_margin (~0.408 m) -> hard stop alpha_ssm = 0
+    # Note: with lambda_acc=1.61e-4, lambda_vel=1.0, Tc=0.002, velocity decays with tau ~ lambda_acc/(lambda_vel*Tc) = 80.5 ms
+    human_close = np.array([p_tool + v_dir * 0.20])
+    zeros_obs = np.zeros((1, 3))
+    out1 = None
+    for step_idx in range(100):
+        out = ctrl.step(
+            obs_pos=human_close,
+            obs_vel=zeros_obs,
+            obs_acc=zeros_obs,
+            nominal_q=HOME,
+            nominal_Dq=nominal_Dq,
+            nominal_DDq=np.zeros(6),
+        )
+        assert out["unfeasible"] == "FEASIBLE"
+        assert out["Dtrajectory_time"] <= 1e-5
+        if step_idx == 0:
+            out1 = out
+    assert out1["Dtrajectory_time"] <= 1e-5
+    assert np.linalg.norm(ctrl.dq) < 0.10
+
+    # Case 2: Human at intermediate distance -> 0.1 < ref_scaling < 0.9, stable across cycles
+    ctrl.reset_state(HOME)
+    ctrl.dq = np.zeros(6)
+    ctrl.Dtrajectory_time = 1.0
+    nominal_Dq_mid = np.array([2.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    human_mid = np.array([p_tool + v_dir * 1.00])
+    scalings = []
+    for _ in range(10):
+        out = ctrl.step(
+            obs_pos=human_mid,
+            obs_vel=zeros_obs,
+            obs_acc=zeros_obs,
+            nominal_q=HOME,
+            nominal_Dq=nominal_Dq_mid,
+            nominal_DDq=np.zeros(6),
+        )
+        assert out["unfeasible"] == "FEASIBLE"
+        assert 0.1 < ctrl.ref_scaling < 0.9
+        assert out["Dtrajectory_time"] <= ctrl.ref_scaling + 1e-5
+        scalings.append(ctrl.ref_scaling)
+    # ref_scaling must not jump back toward 1.0 as actual dq decelerates (evaluated on nominal_Dq)
+    assert max(scalings) - min(scalings) < 0.05
+
+
+def test_velocity_scaling_njit_jacobian_parity(model_wrapper):
+    """Verify Numba compute_velocity_scaling_from_jacobians matches compute_velocity_scaling_for_human_proximity."""
+    import pinocchio as pin
+    from cbf_python.controllers.velocity_scaling import (
+        compute_velocity_scaling_for_human_proximity,
+        compute_velocity_scaling_from_jacobians,
+    )
+
+    model = model_wrapper.model
+    data = model.createData()
+    dq = np.array([1.2, -0.4, 0.3, 0.1, 0.0, 0.0], dtype=np.float64)
+    ddq = np.zeros(6, dtype=np.float64)
+    pin.computeForwardKinematicsDerivatives(model, data, HOME, dq, ddq)
+    pin.updateFramePlacements(model, data)
+
+    f_ids = [
+        model.getFrameId("ur10e_forearm_link"),
+        model.getFrameId("ur10e_wrist_1_link"),
+        model.getFrameId("ur10e_wrist_2_link"),
+        model.getFrameId("ur10e_tool0"),
+    ]
+    nF = len(f_ids)
+    frames_p = np.zeros((nF, 3), dtype=np.float64)
+    Jlins = np.zeros((nF, 3, model.nq), dtype=np.float64)
+    for i, fid in enumerate(f_ids):
+        frames_p[i, :] = data.oMf[fid].translation
+        Jlins[i, :, :] = pin.computeFrameJacobian(
+            model, data, HOME, fid, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
+        )[:3, :]
+
+    p_tool = frames_p[-1]
+    v_tool = Jlins[-1] @ dq
+    v_dir = v_tool / np.linalg.norm(v_tool)
+    obs_p = np.array([
+        p_tool + v_dir * 0.95,
+        [np.nan, np.nan, np.nan],
+        p_tool - v_dir * 0.40,
+    ], dtype=np.float64)
+    obs_v = np.array([
+        -0.5 * v_dir,
+        [np.nan, np.nan, np.nan],
+        0.2 * v_dir,
+    ], dtype=np.float64)
+    segs = np.array([[i, i + 1] for i in range(nF - 1)], dtype=np.int64)
+
+    for use_caps in (True, False):
+        caps_arg = segs if use_caps else None
+        for use_meas in (True, False):
+            sc_ref = compute_velocity_scaling_for_human_proximity(
+                model=model, data=data, q=HOME, dq=dq, ddq=ddq,
+                tool_frame_ids=f_ids, human_positions_world=obs_p,
+                minimum_distance=0.35, reaction_time=0.15, max_deceleration=2.5,
+                human_max_speed=1.6, capsule_segments=caps_arg,
+                robot_capsule_radius=0.025, human_capsule_radius=0.025,
+                human_velocities_world=obs_v, use_measured_human_velocity=use_meas,
+            )
+            sc_jac = compute_velocity_scaling_from_jacobians(
+                frames_p=frames_p, Jlins=Jlins, nominal_Dq=dq,
+                human_positions_world=obs_p,
+                minimum_distance=0.35, reaction_time=0.15, max_deceleration=2.5,
+                human_max_speed=1.6, capsule_segments=caps_arg,
+                robot_capsule_radius=0.025, human_capsule_radius=0.025,
+                human_velocities_world=obs_v, use_measured_human_velocity=use_meas,
+            )
+            assert np.isclose(sc_jac, sc_ref, atol=1e-12), (
+                f"Mismatch for use_caps={use_caps}, use_meas={use_meas}: {sc_jac} vs {sc_ref}"
+            )
+
+
+def test_njit_controller_helpers_numerical_parity(model_wrapper):
+    """Verify Numba objective, tube integration, damped_pinv_svd, polynomial, and Gaussian kernels."""
+    from cbf_python.controllers.kernels.numba_kernels import (
+        combine_qp_objective_inplace,
+        integrate_and_update_tube_inplace,
+    )
+    from cbf_python.controllers.kernels.cbf_numba_lib import damped_pinv_svd
+    from cbf_python.controllers.polynomial_controller import compute_generic_lambda
+
+    rng = np.random.default_rng(42)
+    n = 7
+    mats = [rng.standard_normal((n, n)) for _ in range(5)]
+    vecs = [rng.standard_normal(n) for _ in range(4)]
+    ws = (2440.67, 1.0, 0.0503, 1.61e-4, 1e5)
+    P_out = np.zeros((n, n), dtype=np.float64)
+    b_out = np.zeros(n, dtype=np.float64)
+    combine_qp_objective_inplace(P_out, b_out, *mats, *vecs, *ws)
+    P_ref = sum(w * m for w, m in zip(ws, mats))
+    b_ref = sum(w * v for w, v in zip(ws[:4], vecs))
+    assert np.allclose(P_out, P_ref, atol=1e-12)
+    assert np.allclose(b_out, b_ref, atol=1e-12)
+
+    # Tube integration & clamping
+    q = np.zeros(6, dtype=np.float64)
+    dq = np.ones(6, dtype=np.float64) * 0.5
+    ddq = -np.ones(6, dtype=np.float64) * 2.0
+    nom_q = np.zeros(6, dtype=np.float64)
+    cfg_lim = np.full(6, 0.05, dtype=np.float64)
+    cur_lim = np.full(6, 0.05, dtype=np.float64)
+    tt, dt_s, max_r, chk, rec = integrate_and_update_tube_inplace(
+        q, dq, ddq, nom_q, cfg_lim, cur_lim, 0.002, 0.1, 0.99, 20.0, False, False
+    )
+    assert np.isclose(dt_s, 1.0, atol=1e-12)
+    assert np.isclose(tt, 0.1 + 0.99 * 0.002 + 0.5 * 20.0 * (0.002 ** 2), atol=1e-12)
+    assert chk is False and rec == 0 and max_r < 1.0
+
+    # damped_pinv_svd parity vs reference formula
+    J = rng.standard_normal((6, 6))
+    damping = 1e-4
+    U, S, Vt = np.linalg.svd(J, full_matrices=False)
+    ref_pinv = Vt.T @ np.diag(S / (S ** 2 + damping ** 2)) @ U.T
+    assert np.allclose(damped_pinv_svd(J, damping), ref_pinv, atol=1e-12)
+
+    # Polynomial blending helper
+    params = [10.0, 2.0, 1.0, 2.0, 0.4]
+    assert np.isclose(compute_generic_lambda(-0.1, 0.5, params), 10.0)
+    assert np.isclose(compute_generic_lambda(0.6, 0.5, params), 2.0)
+    s = 0.25 / 0.5
+    assert np.isclose(compute_generic_lambda(0.25, 0.5, params), 10.0 + (2.0 - 10.0) * (0.4 * s + 0.6 * s ** 2))
+
+    # Gaussian mixture blending parity
+    g_cfg = GaussianControllerConfig(
+        n_gaussian_sets=2,
+        gaussian_sets=[
+            GaussianSet(means={"h": 0.0, "d": 0.1, "v_rel": -0.5}, covariance=np.eye(3) * 0.1, lambda_ref={"pos": 100.0, "vel": 1.0, "acc": 1e-3, "scaling": 5.0, "gamma": 2.0}),
+            GaussianSet(means={"h": 0.5, "d": 0.8, "v_rel": 0.2}, covariance=np.eye(3) * 0.2, lambda_ref={"pos": 500.0, "vel": 2.0, "acc": 1e-4, "scaling": 15.0, "gamma": 6.0}),
+        ],
+    )
+    g_cfg.precompute_gaussian_parameters()
+    g_ctrl = GaussianController(model_wrapper=model_wrapper, cfg=g_cfg, useCbf=True)
+    x = np.array([0.2, 0.4, -0.1])
+    ws_raw = [
+        gs.norm_const * np.exp(-0.5 * float((x - np.array([gs.means["h"], gs.means["d"], gs.means["v_rel"]])).T @ gs.inv_covariance @ (x - np.array([gs.means["h"], gs.means["d"], gs.means["v_rel"]]))))
+        for gs in g_cfg.gaussian_sets
+    ]
+    wn = [w / sum(ws_raw) for w in ws_raw]
+    g_ctrl.update_parameters(float(x[0]), float(x[1]), float(x[2]))
+    assert np.isclose(g_ctrl.cfg.lambda_pos, wn[0] * 100.0 + wn[1] * 500.0, atol=1e-12)
+    assert np.isclose(g_ctrl.cfg.gamma, wn[0] * 2.0 + wn[1] * 6.0, atol=1e-12)
+
+
 
 

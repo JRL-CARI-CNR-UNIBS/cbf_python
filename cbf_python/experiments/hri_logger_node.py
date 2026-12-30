@@ -129,6 +129,7 @@ class HriLoggerNode(Node):
         output_dir: Path,
         n_human_keypoints: int = 20,
         joint_names: Sequence[str] = UR10E_JOINTS,
+        metadata_wait_timeout_s: float = 0.5,
     ) -> None:
         super().__init__("hri_logger_node")
         self.output_dir = Path(output_dir)
@@ -136,12 +137,17 @@ class HriLoggerNode(Node):
         self.n_human_keypoints = int(n_human_keypoints)
         self.joint_names = list(joint_names)
         self.dof = len(self.joint_names)
+        self._metadata_wait_timeout_s = float(metadata_wait_timeout_s)
 
         # Mutex protecting file handles, writers, and counters across callbacks
         self._lock = threading.Lock()
         self._active = False
         self._run_dir: Optional[Path] = None
         self._pending_meta: Dict[str, Any] = {}
+        self._has_fresh_meta: bool = False
+        self._last_consumed_run_id: Optional[str] = None
+        self._awaiting_metadata: bool = False
+        self._meta_wait_timer: Optional[Any] = None
 
         self._files: Dict[str, Any] = {}
         self._writers: Dict[str, Any] = {}
@@ -204,13 +210,30 @@ class HriLoggerNode(Node):
         """Convert ROS header.stamp to floating-point seconds."""
         return float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
 
+    def _cancel_meta_wait_timer_locked(self) -> None:
+        """Cancel and destroy any pending metadata wait timer (expects self._lock held)."""
+        if self._meta_wait_timer is not None:
+            try:
+                self._meta_wait_timer.cancel()
+                self.destroy_timer(self._meta_wait_timer)
+            except Exception:
+                pass
+            self._meta_wait_timer = None
+
     def _open_run_files(self) -> None:
-        """Create run directory, write run_metadata.yaml, and open all 7 CSV files."""
+        """Create run directory, write run_metadata.yaml, and open all 8 CSV files."""
+        self._cancel_meta_wait_timer_locked()
+        self._awaiting_metadata = False
+
         ts_dir = datetime.now().strftime("%Y%m%d_%H%M%S")
         ts_file = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
 
         # Build standardized folder name: experiment_<1|2a-d|3>_<method_name>_<YYYYMMDD_HHMMSS>
         meta = dict(self._pending_meta)
+        run_id = meta.get("run_id")
+        if run_id is not None:
+            self._last_consumed_run_id = str(run_id)
+        self._has_fresh_meta = False
         run_dir = self.output_dir / format_run_dirname(meta, ts_dir)
         run_dir.mkdir(parents=True, exist_ok=True)
         self._run_dir = run_dir
@@ -268,6 +291,10 @@ class HriLoggerNode(Node):
 
     def _close_run_files_locked(self) -> None:
         """Internal helper (expects self._lock held) to flush and close all CSV handles."""
+        self._cancel_meta_wait_timer_locked()
+        self._awaiting_metadata = False
+        self._pending_meta = {}
+        self._has_fresh_meta = False
         if not self._active and not self._files:
             return
         self._active = False
@@ -285,24 +312,57 @@ class HriLoggerNode(Node):
             self.get_logger().info(f"Recording stopped ({self._run_dir}) | rows={self._msg_counts}")
             self._run_dir = None
 
+    def _on_metadata_wait_timeout(self) -> None:
+        """Fallback if test_start=True arrived without fresh metadata within timeout."""
+        with self._lock:
+            self._cancel_meta_wait_timer_locked()
+            if not self._awaiting_metadata or self._active:
+                return
+            self._awaiting_metadata = False
+            self.get_logger().warn(
+                f"No fresh hri_run_metadata received within {self._metadata_wait_timeout_s:.2f}s "
+                "after test_start=True; opening run folder with current metadata."
+            )
+            self._open_run_files()
+
     # ---- ROS 2 Subscription Callbacks ----
     def _on_metadata(self, msg: String) -> None:
-        """Cache JSON experiment metadata before test_start=True arrives."""
+        """Cache JSON experiment metadata and open deferred run if awaiting metadata."""
         try:
             data = json.loads(msg.data)
             if isinstance(data, dict):
                 with self._lock:
+                    run_id = data.get("run_id")
+                    if run_id is not None and str(run_id) == self._last_consumed_run_id:
+                        return
                     self._pending_meta = data
+                    self._has_fresh_meta = True
+                    if self._awaiting_metadata and not self._active:
+                        self._open_run_files()
         except Exception as exc:
             self.get_logger().warn(f"Failed to parse hri_run_metadata: {exc}")
 
     def _on_test_start(self, msg: Bool) -> None:
-        """Open a new recording folder on True, or flush/close files on False."""
+        """Open a new recording folder on True (waiting briefly for fresh metadata if absent), or flush/close on False."""
         with self._lock:
             if msg.data:
                 if self._active:
+                    preserved_meta = dict(self._pending_meta) if self._has_fresh_meta else None
                     self._close_run_files_locked()
-                self._open_run_files()
+                    if preserved_meta is not None:
+                        self._pending_meta = preserved_meta
+                        self._has_fresh_meta = True
+                if self._has_fresh_meta or bool(self._pending_meta):
+                    self._open_run_files()
+                else:
+                    self._awaiting_metadata = True
+                    self._cancel_meta_wait_timer_locked()
+                    self._meta_wait_timer = self.create_timer(
+                        self._metadata_wait_timeout_s, self._on_metadata_wait_timeout
+                    )
+                    self.get_logger().info(
+                        "test_start=True received before hri_run_metadata; waiting briefly for fresh metadata..."
+                    )
             else:
                 self._close_run_files_locked()
 

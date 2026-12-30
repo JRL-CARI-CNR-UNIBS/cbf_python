@@ -1389,16 +1389,8 @@ def write_overleaf_tables(
     # --- Table III: Exp 1 Offline Benchmark & Ablations (Section V-C) ---
     exp1 = [r for r in runs if r.experiment == "exp1_blind_replay"]
     e1_map = {r.method_key: r for r in exp1}
-    nom_run = e1_map.get("nominal")
-    nom_note = (
-        f"Unfiltered nominal replay caused {int(nom_run.metrics.get('n_collision_events', 0))} collision event(s) "
-        f"({nom_run.metrics.get('pct_collision', 0.0):.2f}\\% of cycles below 0.0~m)."
-        if nom_run is not None
-        else "% TODO: run --exp exp1_blind_replay --controller nominal for dataset hazard sanity check."
-    )
     t3_lines = [
         "% --- TABLE III: EXPERIMENT 1 (OFFLINE BLIND-HUMAN REPLAY) ---",
-        f"% Nominal sanity check: {nom_note}",
         r"\begin{table*}[t]",
         r"\centering",
         r"\caption{Experiment 1 — Offline Blind-Human Replay: Comparative Benchmark and Uncertainty Ablations}",

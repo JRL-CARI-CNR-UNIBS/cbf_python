@@ -26,12 +26,37 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, Any, List, Sequence
 import numpy as np
+from numba import njit
 import matplotlib.pyplot as plt
 
 from cbf_python.controllers.base_optimal_controller import (
     BCFOptimalController,
     ControllerConfig,
 )
+
+
+@njit(cache=True, fastmath=True)
+def _compute_generic_lambda_njit(
+    h: float, ht: float, lambda_0: float, lambda_f: float, n: float, m: float, w: float
+) -> float:
+    """Compiled piecewise-polynomial weight evaluation as a function of barrier margin h."""
+    if h < 0.0:
+        return lambda_0
+    if h >= ht:
+        return lambda_f
+    norm_h = h / ht if ht > 0.0 else 0.0
+    return lambda_0 + (lambda_f - lambda_0) * (w * (norm_h ** n) + (1.0 - w) * (norm_h ** m))
+
+
+@njit(cache=True, fastmath=True)
+def _eval_polynomial_weights_njit(h: float, ht: float, params_mat: np.ndarray):
+    """Evaluate all 5 polynomial controller parameters [pos, vel, acc, scaling, gamma]."""
+    l_pos = _compute_generic_lambda_njit(h, ht, params_mat[0, 0], params_mat[0, 1], params_mat[0, 2], params_mat[0, 3], params_mat[0, 4])
+    l_vel = _compute_generic_lambda_njit(h, ht, params_mat[1, 0], params_mat[1, 1], params_mat[1, 2], params_mat[1, 3], params_mat[1, 4])
+    l_acc = _compute_generic_lambda_njit(h, ht, params_mat[2, 0], params_mat[2, 1], params_mat[2, 2], params_mat[2, 3], params_mat[2, 4])
+    l_sca = _compute_generic_lambda_njit(h, ht, params_mat[3, 0], params_mat[3, 1], params_mat[3, 2], params_mat[3, 3], params_mat[3, 4])
+    gamma = _compute_generic_lambda_njit(h, ht, params_mat[4, 0], params_mat[4, 1], params_mat[4, 2], params_mat[4, 3], params_mat[4, 4])
+    return l_pos, l_vel, l_acc, l_sca, gamma
 
 
 def compute_generic_lambda(h: float, ht: float, params: Sequence[float]) -> float:
@@ -46,22 +71,17 @@ def compute_generic_lambda(h: float, ht: float, params: Sequence[float]) -> floa
     Returns:
         Interpolated parameter value.
     """
-    lambda_0 = params[0]
-    lambda_f = params[1]
-    n = params[2]
-    m = params[3]
-    w = params[4]
-
-    if h < 0.0:
-        # Incursion inside protective boundary: clamp to maximum safety weight
-        return lambda_0
-    elif h >= ht:
-        # Sufficient clearance: maintain nominal tracking weight
-        return lambda_f
-    else:
-        # Smooth polynomial transition
-        norm_h = h / ht if ht > 0.0 else 0.0
-        return lambda_0 + (lambda_f - lambda_0) * (w * (norm_h ** n) + (1.0 - w) * (norm_h ** m))
+    return float(
+        _compute_generic_lambda_njit(
+            float(h),
+            float(ht),
+            float(params[0]),
+            float(params[1]),
+            float(params[2]),
+            float(params[3]),
+            float(params[4]),
+        )
+    )
 
 
 @dataclass
@@ -104,12 +124,22 @@ class PolynomialControllerConfig(ControllerConfig):
     )
 
     def generate_poly_dict(self) -> None:
-        """Assemble dictionary of polynomial parameter lists for each weight category."""
+        """Assemble dictionary and contiguous (5, 5) float64 matrix of polynomial parameters."""
         self.polynomial_dict["pos"] = [self.lambda_0_pos, self.lambda_f_pos, self.n_pos, self.m_pos, self.w_pos]
         self.polynomial_dict["vel"] = [self.lambda_0_vel, self.lambda_f_vel, self.n_vel, self.m_vel, self.w_vel]
         self.polynomial_dict["acc"] = [self.lambda_0_acc, self.lambda_f_acc, self.n_acc, self.m_acc, self.w_acc]
         self.polynomial_dict["scaling"] = [self.lambda_0_scaling, self.lambda_f_scaling, self.n_scaling, self.m_scaling, self.w_scaling]
         self.polynomial_dict["gamma"] = [self.gamma_0, self.gamma_f, self.n_gamma, self.m_gamma, self.w_gamma]
+        self._poly_matrix = np.ascontiguousarray(
+            [
+                self.polynomial_dict["pos"],
+                self.polynomial_dict["vel"],
+                self.polynomial_dict["acc"],
+                self.polynomial_dict["scaling"],
+                self.polynomial_dict["gamma"],
+            ],
+            dtype=np.float64,
+        )
 
     def __str__(self) -> str:
         base_str = super().__str__().replace("ControllerConfig:", "PolynomialControllerConfig:")
@@ -232,8 +262,10 @@ class PolynomialOptimalController(BCFOptimalController):
 
     def update_parameters(self, h: float, d: float, v_rel: float) -> None:
         """Modulate controller weights in real time according to current barrier margin h."""
-        self.cfg.lambda_pos = compute_generic_lambda(h, self.cfg.h_t, self.cfg.polynomial_dict["pos"])
-        self.cfg.lambda_vel = compute_generic_lambda(h, self.cfg.h_t, self.cfg.polynomial_dict["vel"])
-        self.cfg.lambda_acc = compute_generic_lambda(h, self.cfg.h_t, self.cfg.polynomial_dict["acc"])
-        self.cfg.lambda_scaling = compute_generic_lambda(h, self.cfg.h_t, self.cfg.polynomial_dict["scaling"])
-        self.cfg.gamma = compute_generic_lambda(h, self.cfg.h_t, self.cfg.polynomial_dict["gamma"])
+        (
+            self.cfg.lambda_pos,
+            self.cfg.lambda_vel,
+            self.cfg.lambda_acc,
+            self.cfg.lambda_scaling,
+            self.cfg.gamma,
+        ) = _eval_polynomial_weights_njit(float(h), float(self.cfg.h_t), self.cfg._poly_matrix)
